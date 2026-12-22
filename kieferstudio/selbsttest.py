@@ -63,7 +63,7 @@ def pruefen(schreibe):
     soll("Gipsmodelle: Biss gefunden", q is not None and 2.5 < q.overjet < 5 and abs(q.mitte) < 1 and
          min(q.rechts, q.links) > 8, f"Schneidezähne {q.overjet:.1f} mm waagerecht, Mitte {q.mitte:+.1f} mm")
     h = [np.ptp(g.zahnbogen(k).bewegt(g.matrix(k)).V @ g.basis.Rb[2]) for k in ("ok", "uk")]
-    soll("Gipsmodelle: Sockel ausgeblendet", h[0] < 26 and h[1] < 18, f"Höhe {h[0]:.0f} und {h[1]:.0f} mm")
+    soll("Gipsmodelle: Sockel ausgeblendet", h[0] < 20 and h[1] < 16, f"Höhe {h[0]:.0f} und {h[1]:.0f} mm")
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QPointF, Qt, QTimer

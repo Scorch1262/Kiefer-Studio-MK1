@@ -1,5 +1,14 @@
 # Änderungen
 
+## 1.2.1
+- Anzeigefehler behoben: Um gescannte Kiefer lagen zerrissene Zahnfleisch-Fetzen des Modellschädels, zum Teil frei
+  schwebend. Mit Scan wird jetzt nur noch das gescannte Zahnfleisch gezeigt
+- Das Zahnfleisch läuft vom Scanrand glatt bis auf den Knochen weiter, statt als offene Kante davor zu enden
+- Modellknochen ragt nicht mehr durch das gescannte Zahnfleisch
+- Sockel wird auch dort sauber abgeschnitten, wo die Umschlagfalte unter vorstehenden Schneidezähnen liegt
+- Kleine Scanlöcher werden geschlossen
+- Beispiel-Gipsmodelle mit echten Unterschnitten, übrige Beispiel-Scans ohne Löcher im Zahnfleisch
+
 ## 1.2.0
 - Scans von Gipsmodellen: Der Sockel verfälscht Lage, Größe und Biss nicht mehr. Bisher rutschte der Unterkiefer dadurch
   mehrere Millimeter nach hinten (starker Überbiss)

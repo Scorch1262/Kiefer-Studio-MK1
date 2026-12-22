@@ -1,9 +1,9 @@
 """Erzeugt künstliche Gipsmodelle mit Sockel: zwei Dateien ohne gemeinsamen Biss, Lage bekannt.
 
-Aus den Beispiel-Zahnreihen (keine Patientendaten) entsteht eine andere Kieferform mit Gaumen, Umschlagfalte,
-Gipsperlen und getrimmtem Sockel. Jeder Kiefer liegt in einem eigenen, verdrehten Koordinatensystem.
+Aus Zähnen und Kiefer des Modellschädels (keine Patientendaten) entsteht eine andere Kieferform mit Gaumen,
+Umschlagfalte, Unterschnitten und getrimmtem Sockel. Jeder Kiefer liegt in einem eigenen, verdrehten Koordinatensystem.
 fall(seed) liefert beliebig viele Testfälle; direkt gestartet schreibt das Skript die Beispieldateien.
-Zusätzlich nötig: fast-simplification"""
+Zusätzlich nötig: fast-simplification, scikit-image"""
 import json
 import os
 import sys
@@ -11,6 +11,8 @@ import sys
 import fast_simplification
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import Delaunay
+from skimage import measure
 
 HIER = os.path.dirname(os.path.abspath(__file__))
 WURZEL = os.path.dirname(HIER)
@@ -18,19 +20,11 @@ sys.path.insert(0, WURZEL)
 from kieferstudio import platzierung as pl                             # noqa: E402
 from kieferstudio.anatomie import Anatomie                             # noqa: E402
 from kieferstudio.mechanik import Hoehenkarte, drehmatrix              # noqa: E402
-from kieferstudio.netz import Netz, lade_stl, schreibe_stl             # noqa: E402
+from kieferstudio.netz import Netz, flaechenpunkte, groesstes_stueck, schreibe_stl  # noqa: E402
 
 BSP = os.path.join(WURZEL, "beispiele")
 AN = Anatomie.laden()
 Rb = AN.Rb
-
-
-def zahnreihe(name, saat):
-    """Beispieldatei zurück in Schädelkoordinaten (Lage wie in beispiele_bauen.ablegen); beide sind im Schlussbiss."""
-    rng = np.random.default_rng(saat)
-    R = drehmatrix(rng.normal(size=3) * 1.4)
-    t = rng.normal(size=3) * 25
-    return lade_stl(os.path.join(BSP, name + ".stl"))[0].bewegt(np.linalg.inv(pl.mat(R, t)))
 
 
 def verformt(n, a):
@@ -59,66 +53,57 @@ def abgenutzt(o, u, weit=0.7, rest=0.3):
     return Netz(B @ Rb, o.F)
 
 
-def gipsmodell(n, ok, rng, zelle=0.25, perlen=3, dreiecke=120000):
-    """Höhenfeld-Modell mit Gaumen/Mundboden, Umschlagfalte und getrimmtem Sockel."""
-    X = n.V.astype(float) @ Rb.T
-    s = 1 if ok else -1                                      # s·z wächst Richtung Zahnfleisch
-    lo, hi = X[:, :2].min(0) - 9, X[:, :2].max(0) + 9
-    h = Hoehenkarte.aus_flaechen([(n.V, n.F)], Rb, not ok, (lo, hi), zelle)
-    g = h.gueltig()
-    Z = np.where(g, h.H * s, np.nan)
-    rand = np.nanquantile(Z, 0.97)
-    ny, nx = Z.shape
-    xx, yy = h.x0 + np.arange(nx) * zelle, h.y0 + np.arange(ny) * zelle
-    XX, YY = np.meshgrid(xx, yy)
-    tiefe = rand + rng.uniform(1, 5)
-    d, ix = ndimage.distance_transform_edt(~g, return_indices=True)
-    d = d * zelle
-    rz = Z[tuple(ix)]
-    innen = ndimage.binary_fill_holes(g | ((YY < np.median(X[:, 1])) & (np.abs(XX - X[:, 0].mean()) < 20)
-                                           & (YY > X[:, 1].min()))) & ~g
-    gaumen = np.minimum(rz + d * 5, rand + np.minimum(d * (.5 if ok else .2), 9 if ok else 3))
-    aussen = np.minimum(rz + d * 5, np.minimum(rand + d * .6, tiefe))
-    Zv = np.where(g, Z, np.where(innen, gaumen, aussen))
-    Zv = np.where(g, Zv, ndimage.gaussian_filter(Zv, 1.2))
-    Zv += ndimage.gaussian_filter(rng.normal(size=Zv.shape), 1.2) * .05
-    for _ in range(perlen):                                  # Gipsperlen aus Luftblasen im Abdruck
-        j, i = np.argwhere(g)[rng.integers(g.sum())]
-        r = rng.uniform(.3, .8)
-        q = np.hypot(XX - xx[i], YY - yy[j])
-        m = q < r
-        Zv[m] = np.minimum(Zv[m], Zv[j, i] - np.sqrt(r * r - q[m] ** 2) * .8)
-    # getrimmter Sockel, leicht schief
-    hoch = rng.uniform(12, 26)
-    kipp = np.tan(np.radians(rng.uniform(-6, 6, 2)))
-    cx, w2 = (lo[0] + hi[0]) / 2, (hi[0] - lo[0]) / 2 - 1
-    f = rng.uniform(.45, .7)
-    P = ((np.abs(XX - cx) < w2) & (YY > lo[1] + 1)
-         & (YY < hi[1] - 1 - np.maximum(np.abs(XX - cx) - w2 * (1 - f), 0) * rng.uniform(.8, 1.5)))
-    P = ndimage.binary_erosion(P)
-    boden = tiefe + hoch + kipp[0] * (XX - cx) + kipp[1] * (YY - YY.mean())
-    nr = -np.ones(P.shape, int)
-    N = int(P.sum())
-    nr[P] = np.arange(N)
-    V = np.vstack([np.stack([XX[P], YY[P], Zv[P] * s], 1), np.stack([XX[P], YY[P], boden[P] * s], 1)])
-    a, b, c, e = nr[:-1, :-1], nr[:-1, 1:], nr[1:, 1:], nr[1:, :-1]
-    q = (a >= 0) & (b >= 0) & (c >= 0) & (e >= 0)
-    a, b, c, e = a[q], b[q], c[q], e[q]
-    F = np.vstack([np.stack([a, b, c], 1), np.stack([a, c, e], 1)])
-    K = np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
-    key = np.sort(K, 1)
-    key = key[:, 0] * N + key[:, 1]
-    u, wie_oft = np.unique(key, return_counts=True)
-    r = K[np.isin(key, u[wie_oft == 1])]
-    F = np.vstack([F, F[:, ::-1] + N, np.stack([r[:, 1], r[:, 0], r[:, 0] + N], 1),
-                   np.stack([r[:, 1], r[:, 0] + N, r[:, 1] + N], 1)])
-    if ok:
+def gipsmodell(k, rng, falte=15.0, zelle=0.35):
+    """Kiefer aus Zähnen, Zahnfleisch und Knochen des Modellschädels als Gipsblock, mit echten Unterschnitten.
+
+    Gerechnet wird in einem Voxelraster: Von der Kaufläche her Unerreichbares ist Gips, dazu kommen Umschlagfalte,
+    Gaumen/Mundboden und ein getrimmter Sockel. k: „ok“ oder „uk“."""
+    vz = -1 if k == "ok" else 1                              # vz·z wächst zur Kaufläche hin
+    Z = np.vstack([t.V for t in AN.gruppe("zahn_" + k)]) @ Rb.T
+    lo, hi = Z.min(0) - [11, 8, 0], Z.max(0) + [11, 11, 0]
+    kau = (Z[:, 2] * vz).max()
+    lo[2], hi[2] = sorted((vz * (kau + 3), vz * (kau - 42)))
+    n = np.ceil((hi - lo) / zelle).astype(int)
+    S = np.zeros(n, bool)
+    for t in AN.gruppe("zahn_" + k, "gum_" + k, "schaedel" if k == "ok" else "mandibula"):
+        B = t.V @ Rb.T
+        if (B.max(0) < lo).any() or (B.min(0) > hi).any():
+            continue
+        P, _ = flaechenpunkte(B, t.F, 0.22)
+        i = np.floor((P - lo) / zelle).astype(int)
+        S[tuple(i[((i >= 0) & (i < n)).all(1)].T)] = True
+    S = ndimage.binary_dilation(S, iterations=2)
+    L, _ = ndimage.label(~S)
+    S = ndimage.binary_erosion(L != L[n[0] // 2, n[1] - 1, -1 if vz > 0 else 0], iterations=2)
+    x, y = np.meshgrid(lo[0] + (np.arange(n[0]) + 0.5) * zelle, lo[1] + (np.arange(n[1]) + 0.5) * zelle, indexing="ij")
+    t = kau - (lo[2] + (np.arange(n[2]) + 0.5) * zelle) * vz                 # Tiefe unter der Kaufläche
+    if k == "uk":                                            # aufsteigender Kieferast ist auf keinem Gipsmodell
+        S &= ~((y < Z[:, 1].min() - 1.5)[:, :, None] & (t < 6.0))
+    krone = S[:, :, (t > 0) & (t < 7)].any(2)
+    p = np.argwhere(krone)[::9]
+    innen = (Delaunay(p).find_simplex(np.argwhere(np.ones(krone.shape, bool))) >= 0).reshape(krone.shape) & ~krone
+    d = ndimage.distance_transform_edt(~krone) * zelle
+    aussen = falte - 3 * np.clip((y.max() - 14 - y) / 35, 0, 1) + 1.5 - np.minimum(np.abs(d - 2.2) * 0.8, 3.5)
+    aussen += ndimage.gaussian_filter(rng.normal(size=d.shape), 12) * 20
+    boden = 19 - np.minimum(d * 0.45, 7) if k == "ok" else 11 - np.minimum(d * 0.45, 1)
+    grund = ndimage.gaussian_filter(np.where(innen, boden, aussen), 2)
+    w, cx = (hi[0] - lo[0]) / 2 - 1, (lo[0] + hi[0]) / 2
+    form2 = ((np.abs(x - cx) < w) & (y > lo[1] + 1) & (y < hi[1] - 1 - np.maximum(np.abs(x - cx) - w * 0.45, 0)))
+    S |= t > grund[:, :, None]
+    S &= form2[:, :, None] & (t < 36 + x[:, :, None] * 0.05)
+    G = ndimage.gaussian_filter(np.pad(S, 2).astype(np.float32), 0.9)
+    G += ndimage.gaussian_filter(rng.normal(size=G.shape).astype(np.float32), 1.2) * 0.08
+    V, F, _, _ = measure.marching_cubes(G, 0.5)
+    V, F = groesstes_stueck(((V - 2 + 0.5) * zelle + lo).astype(np.float32), F.astype(np.int32), 0.02)
+    if np.einsum("ij,ij->i", V[F[:, 0]], np.cross(V[F[:, 1]], V[F[:, 2]])).sum() < 0:
         F = F[:, ::-1]
-    v, f = (V @ Rb).astype(np.float32), F.astype(np.int32)
-    for agg in (3, 5, 8):                                    # steile Wände geben erst in weiteren Durchgängen nach
-        if len(f) > 1.1 * dreiecke:
-            v, f = fast_simplification.simplify(v, f, 1 - dreiecke / len(f), agg=agg)
-    return Netz(v, f)
+    return Netz((V @ Rb).astype(np.float32), F)
+
+
+def verkleinert(n, dreiecke):
+    v, f = fast_simplification.simplify(np.ascontiguousarray(n.V, np.float32), np.ascontiguousarray(n.F, np.int32),
+                                        1 - dreiecke / len(n.F), agg=4)
+    return Netz(v, f.astype(np.int32))
 
 
 def zufall(rng):
@@ -127,18 +112,16 @@ def zufall(rng):
 
 def fall(seed, dreiecke=120000):
     """(Oberkiefer, Unterkiefer, A, C): Scans in eigenen Lagen; inv(A)·x_ok und inv(C)·x_uk sind im Schlussbiss."""
-    o, u = zahnreihe("Beispiel_Oberkiefer", 11), zahnreihe("Beispiel_Unterkiefer", 12)
     rng = np.random.default_rng(seed)
     a = form(rng)
-    o, u = verformt(o, a), verformt(u, a)
-    o = abgenutzt(o, u)
-    go, gu = gipsmodell(o, True, rng, dreiecke=dreiecke), gipsmodell(u, False, rng, dreiecke=dreiecke)
+    o, u = verformt(gipsmodell("ok", rng), a), verformt(gipsmodell("uk", rng), a)
+    go, gu = verkleinert(abgenutzt(o, u), dreiecke), verkleinert(u, dreiecke)
     A, C = zufall(rng), zufall(rng)
     return go.bewegt(A), gu.bewegt(C), A, C
 
 
 if __name__ == "__main__":
-    ok, uk, A, C = fall(3, 56000)
+    ok, uk, A, C = fall(3, 70000)
     schreibe_stl(os.path.join(BSP, "Beispiel_Gips_Oberkiefer.stl"), ok.V, ok.F, "Kuenstliches Gipsmodell")
     schreibe_stl(os.path.join(BSP, "Beispiel_Gips_Unterkiefer.stl"), uk.V, uk.F, "Kuenstliches Gipsmodell")
     with open(os.path.join(WURZEL, "tests", "gips_lage.json"), "w") as d:

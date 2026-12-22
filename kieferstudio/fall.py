@@ -11,7 +11,7 @@ from . import bogen as bg
 from . import platzierung as pl
 from .anatomie import Anatomie, verformung
 from .mechanik import Hoehenkarte, Lage, drehmatrix, drehvektor
-from .netz import Netz, ausduennen, flaechenpunkte, groesstes_stueck
+from .netz import Netz, ausduennen, eckpunkt_normalen, flaechenpunkte, groesstes_stueck
 
 HAERTE = {"hart": 250.0, "mittel": 90.0, "weich": 30.0}     # N/mm³, Zahn-Schiene-Kontakt
 
@@ -79,7 +79,8 @@ class Fall:
         self._punkte = {}
         self._dicht = {}
         self._krone_maske = {}
-        self._schnitt = {}                                 # Kiefer -> (Scan, Scan ohne Sockel)
+        self._schnitt = {}                                 # Kiefer -> (Scan, Scan ohne Sockel, Schnitt)
+        self._bild = {}                                    # Kiefer -> (Zahnbogen, Schädel, Netz, echte Punkte)
         self._bogen = {}                                   # Kiefer -> (Bogen, Lage beim Erkennen)
 
     # ------------------------------------------------------------------ Scans platzieren
@@ -232,15 +233,40 @@ class Fall:
         """Scan ohne Sockel (Scan-Koordinaten). Ohne erkannten Zahnbogen: der ganze Scan."""
         n = self.scan[k]
         if k not in self._schnitt or self._schnitt[k][0] is not n:
-            aus = n
+            aus, schnitt = n, None
             if k in self._bogen:
                 b, M = self._bogen[k]
                 Rb = self.basis.Rb
-                V, F = bg.ohne_sockel((n.V @ M[:3, :3].T + M[:3, 3]) @ Rb.T, n.F, b, k == "ok")
+                V, F, schnitt = bg.ohne_sockel((n.V @ M[:3, :3].T + M[:3, 3]) @ Rb.T, n.F, b, k == "ok")
                 if len(F) >= 100:
                     aus = Netz(((V @ Rb - M[:3, 3]) @ M[:3, :3]).astype(np.float32), F.astype(np.int32), name=n.name)
-            self._schnitt[k] = (n, aus)
+                else:
+                    schnitt = None
+            self._schnitt[k] = (n, aus, schnitt)
         return self._schnitt[k][1]
+
+    def anzeigenetz(self, k):
+        """Wie zahnbogen(), dazu Zahnfleisch bis über den Knochenrand (nur fürs Bild, nicht fürs Rechnen).
+        Liefert (Netz, Zahl der echten Scan-Eckpunkte)."""
+        n = self.zahnbogen(k)
+        schnitt = self._schnitt[k][2]
+        if schnitt is None:
+            return n, len(n.V)
+        if self._bild.get(k, (None, None))[:2] != (n, self.anat):
+            M, Rb = self._bogen[k][1], self.basis.Rb
+            # Knochen in die Lage bringen, in der der Zahnbogen erkannt wurde
+            T = M @ np.linalg.inv(self.matrix(k))
+            P = []
+            for t in self.anat.gruppe("schaedel" if k == "ok" else "mandibula"):
+                m = n.bewegt(self.matrix(k))
+                if self.anat._nah(t.V, m.V):
+                    P.append(flaechenpunkte(t.V, t.F, 0.5)[0])
+            P = np.vstack(P) if P else np.zeros((0, 3))
+            P = (P @ T[:3, :3].T + T[:3, 3]) @ Rb.T
+            V, F, echt = bg.mit_saum((n.V @ M[:3, :3].T + M[:3, 3]) @ Rb.T, n.F, schnitt, P, 9.0 if k == "ok" else 7.5)
+            netz = Netz(((V @ Rb - M[:3, 3]) @ M[:3, :3]).astype(np.float32), F.astype(np.int32), name=n.name)
+            self._bild[k] = (n, self.anat, netz, echt)
+        return self._bild[k][2:]
 
     def _flaeche(self, k):
         m = self.zahnbogen(k).bewegt(self.matrix(k))
@@ -390,16 +416,48 @@ class Fall:
                 versatz[k] = (np.array(zen), np.array(ver))
         self.versatz = versatz
         self.anat = self.basis.angepasst(g, versatz["ok"], versatz["uk"])
-        # Modell-Zahnfleisch unter dem Scan verschwinden lassen, weiter weg bleibt es stehen
         for k in ("ok", "uk"):
-            if versatz[k] is None:
+            if self.scan[k] is not None:
+                m = self.zahnbogen(k).bewegt(self.matrix(k))
+                self._knochen_dahinter(k, *flaechenpunkte(m.V, m.F, 0.7), 0.9)
+                # noch einmal für den Saum; sein letztes Stück soll im Knochen verschwinden
+                n, echt = self.anzeigenetz(k)
+                m = n.bewegt(self.matrix(k))
+                bis = echt + int(0.7 * (len(m.V) - echt))
+                w = np.arange(len(m.V)) < bis
+                if k == "ok" and self._schnitt[k][2] is not None:
+                    # oben nur Lippen- und Wangenseite; am Gaumen und Flügelbein sind die Knochen dünn und lose
+                    M, Rb = self._bogen[k][1], self.basis.Rb
+                    a = self._schnitt[k][2].nach_aussen((n.V @ M[:3, :3].T + M[:3, 3]) @ Rb.T)
+                    w &= ((n.N @ M[:3, :3].T @ Rb.T)[:, :2] * a).sum(1) > 0.3
+                self._knochen_dahinter(k, m.V[w], m.N[w], 0.4, 6.0)
+
+    def _knochen_dahinter(self, k, P, N, luft, weit=20.0):
+        """Drückt den Modellknochen hinter die Zahnfleischfläche (P, N), damit er nirgends hindurchragt.
+        weit: Knochen, der weiter davor steht (mm), gehört zu etwas anderem und bleibt."""
+        P, N = ausduennen(P, N, 0.7)
+        baum = cKDTree(P)
+        for t in self.anat.gruppe("schaedel" if k == "ok" else "mandibula"):
+            if not self.anat._nah(t.V, P):
                 continue
-            M = self.matrix(k)
-            baum = cKDTree(self._p(k)[0] @ M[:3, :3].T + M[:3, 3])
-            for t in self.anat.gruppe("gum_" + k):
-                d, _ = baum.query(t.V)
-                x = np.clip((2.8 - d) / 1.2, 0, 1) - 0.5 * np.clip((d - 2.8) / 2.0, 0, 1)
-                t.V = t.V - t.N * (1.0 * x)[:, None].astype(np.float32)
+            d, i = baum.query(t.V, k=5, distance_upper_bound=8.0)
+            nah = np.nonzero(np.isfinite(d).all(1))[0]
+            if not len(nah):
+                continue
+            d, i = d[nah], i[nah]
+            w = 1 / (d + 0.3)
+            w /= w.sum(1, keepdims=True)
+            n = (N[i] * w[..., None]).sum(1)
+            n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-9
+            u = t.V[nah] - (P[i] * w[..., None]).sum(1)
+            hoehe = (u * n).sum(1)                          # + = Knochen steht vor dem Scan
+            # neben dem Scanrand (schräger Abstand) weich auslaufen lassen
+            a = np.linalg.norm(u, axis=1)
+            seitlich = np.sqrt(np.maximum(a ** 2 - hoehe ** 2, 0))
+            x = np.clip(1.6 - seitlich / 1.5, 0, 1) * np.clip((weit - hoehe) / 2.0, 0, 1)
+            V = t.V.copy()
+            V[nah] -= (n * (np.maximum(hoehe + luft, 0) * x)[:, None]).astype(np.float32)
+            t.V, t.N = V, eckpunkt_normalen(V, t.F)
 
     def zahnfleisch(self, k, V, F, N):
         """Schätzt je Scan-Eckpunkt den Zahnfleischanteil (0..1) aus der angepassten Vorlage."""

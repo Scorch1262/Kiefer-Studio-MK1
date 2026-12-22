@@ -84,7 +84,8 @@ def objekte_bauen(fall: Fall):
               "zahn_uk": (0.93, 0.91, 0.86), "gum_ok": ZAHNFLEISCH, "gum_uk": ZAHNFLEISCH,
               "zungenbein": (0.80, 0.75, 0.66), "muskel": (0.60, 0.22, 0.20)}
     for t in an.teile:
-        if t.gruppe in ("zahn_ok", "zahn_uk") and da[t.gruppe[-2:]]:
+        # Zähne und Zahnfleisch kommen vom Scan, sobald einer geladen ist
+        if t.gruppe.startswith(("zahn_", "gum_")) and da[t.gruppe[-2:]]:
             continue
         gruppe = {"schaedel": "schaedel", "mandibula": "mandibula", "zahn_ok": "zaehne", "zahn_uk": "zaehne",
                   "gum_ok": "zahnfleisch", "gum_uk": "zahnfleisch", "zungenbein": "mundboden",
@@ -115,11 +116,13 @@ def scan_objekte(fall, neu=True):
         n = fall.scan[k]
         if n is None:
             continue
+        echt = len(n.V)
         if fall.sockel_weg:
-            n = fall.zahnbogen(k)
+            n, echt = fall.anzeigenetz(k)
         m = n.bewegt(fall.matrix(k))
         if neu or merk.get(k, (None,))[0] is not n:
             z = fall.zahnfleisch(k, m.V, m.F, m.N)
+            z[echt:] = 1.0
             merk[k] = (n, hohlschattierung(m.V, m.F, m.N), np.stack([1 - z, z, 0 * z], 1))
         _, ao, p = merk[k]
         aus.append(Objekt("scan_" + k, "zaehne", "fest" if k == "ok" else "uk", m.V,

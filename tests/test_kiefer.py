@@ -240,12 +240,12 @@ class GipsTest(unittest.TestCase):
 
     def test_2_schaedelgroesse_ohne_sockel(self):
         """Der Sockel darf Größe und Neigung nicht verfälschen."""
-        self.assertTrue(0.95 < self.f.anat.skala < 1.08, self.f.anat.skala)
+        self.assertAlmostEqual(self.f.anat.skala, 0.947, delta=0.03)      # wahre Größe des Testmodells
         R = (self.f.matrix("ok") @ self.L["ok"])[:3, :3]
         self.assertLess(np.degrees(np.arccos((np.trace(R) - 1) / 2)), 3.0)
 
     def test_3_sockel_weg(self):
-        for k, hoch in (("ok", 26), ("uk", 18)):
+        for k, hoch in (("ok", 20), ("uk", 16)):
             ganz, rest = self.f.scan[k], self.f.zahnbogen(k)
             self.assertGreater(np.ptp(ganz.bewegt(self.f.matrix(k)).V @ self.f.basis.Rb[2]), 33)
             self.assertLess(np.ptp(rest.bewegt(self.f.matrix(k)).V @ self.f.basis.Rb[2]), hoch)
@@ -269,6 +269,34 @@ class GipsTest(unittest.TestCase):
         self.assertFalse(np.any(f.fein["uk"]))
         self.assertLess(self.abweichung(), 0.5)
 
+    def test_6_kein_doppeltes_zahnfleisch(self):
+        """Mit Scan wird kein Modell-Zahnfleisch gezeichnet, und der Knochen ragt nicht durch das gescannte."""
+        from kieferstudio.fenster import objekte_bauen
+        f = self.f
+        objekte = objekte_bauen(f)
+        self.assertEqual([o.name for o in objekte if o.gruppe == "zahnfleisch"], [])
+        for k, gruppe in (("ok", "schaedel"), ("uk", "mandibula")):
+            m = f.zahnbogen(k).bewegt(f.matrix(k))
+            P, N = netz.flaechenpunkte(m.V, m.F, 0.6)
+            baum = pl.cKDTree(P)
+            zahl = 0
+            for t in f.anat.gruppe(gruppe):
+                d, i = baum.query(t.V)
+                h = ((t.V - P[i]) * N[i]).sum(1)
+                # echt davor (nicht nur schräg neben dem Rand) und nahe
+                zahl += ((h > 0.3) & (h > 0.9 * d) & (d < 3)).sum()
+            self.assertLess(zahl, 30, gruppe)               # einzelne Punkte am Scanrand sind unsichtbar
+
+    def test_7_saum(self):
+        """Das Anzeigenetz schließt an den Scan an, bleibt nahe am Kiefer und zählt nicht beim Rechnen."""
+        for k in ("ok", "uk"):
+            n, (m, echt) = self.f.zahnbogen(k), self.f.anzeigenetz(k)
+            self.assertGreater(len(m.V), echt)
+            np.testing.assert_allclose(m.V[:len(n.V)], n.V, atol=1e-3)
+            d, _ = pl.cKDTree(n.V).query(m.V[echt:])
+            self.assertLess(d.max(), 16.0)
+            self.assertLess(np.quantile(d, 0.5), 7.0)
+
     def test_5_schnitt_ohne_luecken(self):
         """Zuschneiden trennt genau an der Fläche und behält die Dreiecksrichtung."""
         V = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0.0]])
@@ -276,6 +304,19 @@ class GipsTest(unittest.TestCase):
         n = np.cross(W[F[:, 1]] - W[F[:, 0]], W[F[:, 2]] - W[F[:, 0]])
         self.assertAlmostEqual(np.linalg.norm(n, axis=1).sum() / 2, 3.5, places=6)
         self.assertTrue((n[:, 2] >= 0).all())
+
+    def test_8_loecher(self):
+        """Kleine Scanlöcher werden geschlossen, der Außenrand bleibt offen."""
+        x, y = np.meshgrid(np.arange(12.0), np.arange(12.0), indexing="ij")
+        V = np.c_[x.ravel(), y.ravel(), np.zeros(144)]
+        i = np.arange(144).reshape(12, 12)
+        a, b, c, d = i[:-1, :-1], i[1:, :-1], i[1:, 1:], i[:-1, 1:]
+        F = np.concatenate([np.stack([a, b, c], -1).reshape(-1, 3), np.stack([a, c, d], -1).reshape(-1, 3)])
+        F = F[~(F == i[5, 5]).any(1)]                       # Loch um einen Punkt
+        W, G = bogen.loecher_schliessen(V, F, 14.0)
+        n = np.cross(W[G[:, 1]] - W[G[:, 0]], W[G[:, 2]] - W[G[:, 0]])
+        self.assertAlmostEqual(n[:, 2].sum() / 2, 121.0, places=6)
+        self.assertTrue((n[:, 2] > 0).all())
 
 
 if __name__ == "__main__":

@@ -65,6 +65,25 @@ def raster(kiefer):
     return vol, zahn, lo
 
 
+def zahnfleisch_schliessen(vol, lo, vz):
+    """Spalten zwischen Zahnhals und Zahnfleisch des Modells schließen (sonst hat der Scan dort Löcher).
+
+    Nur oberhalb der Kronen, Kauflächen und Zahnzwischenräume bleiben unverändert."""
+    h = (lo[2] + (np.arange(vol.shape[2]) + .5) * Z) * vz                     # wächst von der Kaufläche weg
+    unten = h[vol.any((0, 1))].min()
+    r = 6
+    zu = np.pad(vol, r)
+    zu = ndimage.distance_transform_edt(~zu) <= r                             # Schließen mit 1,3-mm-Kugel
+    zu = ndimage.distance_transform_edt(zu) > r
+    zu = zu[r:-r, r:-r, r:-r]
+    grenze = unten + 7.0 + 1.5 * np.clip((np.arange(vol.shape[1]) * Z + lo[1] - (lo[1] + vol.shape[1] * Z - 28)) / 14, 0, 1)
+    neu = vol | (zu & (h[None, None] > grenze[None, :, None]))
+    # Hohlräume, die von der Kaufläche aus nicht erreichbar sind, füllen
+    luft, _ = ndimage.label(~neu)
+    aussen = luft[0, 0, 0 if vz > 0 else -1]
+    return luft != aussen
+
+
 def abstand(vol, glatt=0.9):
     """Vorzeichenbehafteter Abstand (außen positiv), geglättet."""
     d = ndimage.distance_transform_edt(~vol).astype(np.float32) - ndimage.distance_transform_edt(vol).astype(np.float32)
@@ -116,6 +135,7 @@ def ablegen(name, v, f, saat):
 
 os.makedirs(AUS, exist_ok=True)
 vo, zo, lo_o = raster("ok")
+vo = zahnfleisch_schliessen(vo, lo_o, 1)
 fo = abstand(vo)
 v, f = netz(fo, lo_o, 110000)
 v, f = offen_schneiden(v, f, 1, 13.5)
@@ -129,6 +149,7 @@ hoch = v.copy()
 hoch[:, 2] -= 0.9 * w * w * (3 - 2 * w)
 ablegen("Beispiel_Oberkiefer_zu_hoher_Zahn", hoch, f, 12)
 vu, zu, lo_u = raster("uk")
+vu = zahnfleisch_schliessen(vu, lo_u, -1)
 fu = abstand(vu)
 v, f = netz(fu, lo_u, 110000)
 ablegen("Beispiel_Unterkiefer", *offen_schneiden(v, f, -1, 13.0), 12)

@@ -1,4 +1,4 @@
-# Kiefer-Studio-MK1 · v1.2.0
+# Kiefer-Studio-MK1 · v1.2.1
 
 Lokales Windows-Programm (eine einzelne exe, keine Web-App), das 3D-Scans von Ober- und Unterkiefer
 automatisch in einen menschlichen Schädel setzt, eine Knirschschiene einfügt und sichtbar macht, wie
@@ -100,8 +100,10 @@ eine langsamere Software-Darstellung an (`Kiefer-Studio-MK1.exe --software`).
   Scans behalten ihre echte Größe, der Schädel wird passend skaliert und der Kieferknochen an den Zahnbogen gezogen.
 - **Biss ohne gemeinsame Aufnahme:** Viele Unterkieferlagen werden verglichen, die besten unter leichtem Druck
   zusammengesetzt. Gewertet wird viel gleichmäßiger Kontakt rechts und links, dazu übliche Stellung der Schneidezähne und
-  Mittellinien. Bei künstlichen Gipsmodellen mit bekanntem Biss lag die Abweichung bei rund 0,1 mm, mit mehreren
+  Mittellinien. Bei künstlichen Gipsmodellen mit bekanntem Biss lag die Abweichung unter 0,5 mm, mit mehreren
   fehlenden Backenzähnen bei 1 bis 1,6 mm.
+- **Zahnfleisch:** Mit Scan zeigt das Bild nur das gescannte Zahnfleisch. Vom Scanrand aus wird es bis über den Knochen
+  weitergeführt, und der Modellknochen weicht dahinter zurück. Das betrifft nur das Bild, nicht die Rechnung.
 - **Schiene:** Ihre Innenseite wird auf die Zahnkronen gelegt. Der verbleibende Spalt wird angezeigt.
 - **Biss:** Der Unterkiefer ist ein starrer Körper mit sechs Freiheitsgraden. Gesucht wird die Lage, in der
   Muskelkräfte, Zahnkontakte und Kiefergelenke im Gleichgewicht sind – einmal ohne und einmal mit Schiene.
