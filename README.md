@@ -1,4 +1,4 @@
-# Kiefer-Studio-MK1 · v1.0.0
+# Kiefer-Studio-MK1 · v1.1.0
 
 Lokales Windows-Programm (eine einzelne exe, keine Web-App), das 3D-Scans von Ober- und Unterkiefer
 automatisch in einen menschlichen Schädel setzt, eine Knirschschiene einfügt und sichtbar macht, wie
@@ -15,6 +15,10 @@ Daten übertragen.
 |---|---|
 | ![Vergleich](docs/vergleich.png) | ![Muskeln](docs/muskeln.png) |
 
+**Ansicht „Überlastung“:** Welche Gelenke und Muskeln tragen beim lockeren Zubeißen zu viel?
+
+![Überlastung](docs/ueberlastung.png)
+
 > **Wichtig:** Das ist ein mechanisches Rechenmodell zur Veranschaulichung. Es ist kein Medizinprodukt und
 > ersetzt keine zahnärztliche Untersuchung. Individuell sind nur die Scans und die Schiene – Schädel,
 > Gelenke und Muskeln sind ein Durchschnittsmodell.
@@ -24,10 +28,18 @@ Daten übertragen.
 1. **Scans laden:** Ober- und Unterkiefer (`.stl`) auf die Felder links oder zusammen in die 3D-Ansicht
    ziehen. Lage, Drehung und Einheit der Datei sind egal. Vertauschte Dateien werden erkannt.
 2. **Schiene laden:** STL der Knirschschiene dazuziehen und wählen, ob sie **oben** oder **unten** sitzt.
-3. **Animation wählen:** Schiene einsetzen, Zubeißen, Knirschen seitlich, Knirschen vor, Öffnen –
+3. **Animation wählen:** Schiene einsetzen, Zubeißen, Knirschen seitlich, Knirschen vor, Öffnen, Überlastung –
    jeweils ohne, mit Schiene oder als Vergleich nebeneinander.
 
-Zum Ausprobieren gibt es **Beispiel laden** (künstliche Scans, keine Patientendaten; auch im Ordner `beispiele/`).
+Zum Ausprobieren gibt es den Knopf **Beispiel** (künstliche Scans, keine Patientendaten; auch im Ordner `beispiele/`):
+einmal mit gleichmäßigem Biss und einmal mit einem zu hohen Zahn oben links, der eine deutliche Überlastung auslöst.
+
+### Überlastung beim lockeren Zubeißen
+
+Der Knopf **Überlastung** unter der 3D-Ansicht zeigt den Schädel durchscheinend von rechts und links. Der Kiefer schließt
+nur leicht (40 N, einstellbar). Gelenke und Kaumuskeln, die dabei mehr tragen müssen als bei einem gleichmäßigen, gut
+verzahnten Biss mit derselben Kraft, leuchten auf: Amber ab +20 % (einstellbar), Rot bei hoher Mehrbelastung. Rechts
+stehen alle Werte als Tabelle, dazu wo die Zähne zuerst auftreffen. **Vergleich** stellt ohne und mit Schiene untereinander.
 
 | Maus / Taste | Funktion |
 |---|---|
@@ -52,6 +64,9 @@ Gelenkwerte reagieren auf wenige Zehntelmillimeter – mit einem gescannten Biss
    sie das Beispiel einmal komplett durchrechnen.
 3. Die fertige ZIP liegt danach unter **Releases** (einmal je Versionsnummer) und bei jedem Lauf unter **Artifacts**.
 
+**Ohne Internet auf dem Windows-PC:** Der Ordner `offline_build_kit` baut dieselbe exe offline – der Mac lädt die Pakete,
+der Windows-10-PC baut. Schritt für Schritt in [offline_build_kit/ANLEITUNG.md](offline_build_kit/ANLEITUNG.md).
+
 Neue Version: Nummer in `kieferstudio/__init__.py` erhöhen. Lokal auf einem Windows-PC mit Python 3.12:
 `exe_lokal_bauen.cmd`.
 
@@ -69,12 +84,18 @@ eine langsamere Software-Darstellung an (`Kiefer-Studio-MK1.exe --software`).
 - **Muskeln:** Elf Muskelanteile je Seite mit Kraft-Längen-Kurve (Thelen 2003). Die größte Kraft liegt bei rund
   17 mm Öffnung. Die Beißkraft verteilt sich zur Hälfte nach Wirksamkeit, zur Hälfte gleichmäßig auf die Schließmuskeln.
 
+- **Überlastung:** Beim lockeren Biss wird die Muskelaktivierung mit der kleinsten Summe aus Muskelanstrengung und
+  Gelenklast gesucht (die Schließmuskeln ziehen dabei ähnlich stark mit). Dieselbe Rechnung läuft für einen Vergleichsbiss, bei
+  dem alle Seitenzähne rechts und links gleichmäßig tragen. Angezeigt wird der Unterschied in Prozent.
+
 ### Was das Modell nicht weiß
 
 - Ob jemand mit Schiene tatsächlich **weniger presst**, hängt vom Nervensystem ab und steht nicht in der STL-Datei.
   Dafür gibt es den Regler „Angenommene Entspannung“; bei 0 % ist nur die reine Mechanik zu sehen.
 - Gelenkfedern, Zahnhärte und Bahnneigung sind angenommene Werte. Aussagekräftig ist der Vergleich ohne/mit, nicht
   die einzelne Zahl in Newton.
+- „Überlastet“ heißt hier: mehr als im gleichmäßigen Vergleichsbiss des Modells. Ob ein Muskel oder Gelenk wirklich
+  Beschwerden macht, lässt sich daraus nicht ableiten.
 - Der eigene Schädel, die Lage der Gelenke und die Muskelgröße sind nicht bekannt.
 
 ### Quellen
@@ -95,6 +116,7 @@ kieferstudio/             Programmcode
 assets/                   Schädelmodell, Symbol
 beispiele/                Beispiel-Scans und -Schiene (STL)
 docs/                     Bilder für dieses README
+offline_build_kit/        exe ohne Internet bauen (Mac lädt, Windows 10 baut)
 tests/                    automatische Tests
 tools/                    Hilfsprogramme, mit denen assets/, beispiele/ und docs/ erzeugt wurden
 .github/workflows/        Bau der exe

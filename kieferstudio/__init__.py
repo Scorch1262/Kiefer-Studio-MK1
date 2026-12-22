@@ -1,3 +1,3 @@
 """Kiefer-Studio-MK1 – Ober-/Unterkiefer-Scans im Schädel, Knirschschiene, Kau-Simulation."""
 APP_NAME = "Kiefer-Studio-MK1"
-__version__ = "1.0.0"
+__version__ = "1.1.0"

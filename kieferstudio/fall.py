@@ -36,6 +36,21 @@ class Vergleich:
     winkel: np.ndarray = None                       # Grad um x/y/z
     beisskraft: float = 0.0
     erreicht: bool = True
+    locker: dict = field(default_factory=dict)      # lockeres Zubeißen: {'ref'|'ohne'|'mit': Ergebnis}
+    locker_kraft: float = 0.0
+
+    def ueberlastung(self, zustand):
+        """Mehrbelastung gegenüber einem gleichmäßigen Biss mit derselben lockeren Kraft.
+
+        Gibt (Muskeln, Gelenke rechts/links) als Anteil zurück: 0,3 = 30 % mehr. None, wenn nicht berechenbar."""
+        r, e = self.locker.get("ref"), self.locker.get(zustand)
+        if r is None or e is None:
+            return None
+        grund = max(float(r.aktivierung.max()) * 0.25, 1e-6)       # kaum beteiligte Muskeln nicht überbewerten
+        m = np.where(r.aktivierung > 0, (e.aktivierung - r.aktivierung) / np.maximum(r.aktivierung, grund), 0.0)
+        gr = np.array(r.gelenkdruck)
+        g = (np.array(e.gelenkdruck) - gr) / np.maximum(gr, 0.1 * r.bisskraft)
+        return m, g
 
 
 class Fall:
@@ -503,7 +518,7 @@ class Fall:
         return kart
 
     def simulieren(self, beisskraft=250.0, gleiche_kraft=True, material="hart", entspannung=0.0,
-                   mit_knirschen=True, melden=lambda x: None, karten=None):
+                   mit_knirschen=True, melden=lambda x: None, karten=None, locker_kraft=40.0):
         """Rechnet Schlussbiss und Knirschbewegungen ohne und (falls geladen) mit Schiene."""
         kart = karten or self.karten()
         melden(0.15)
@@ -517,6 +532,10 @@ class Fall:
         k.kontakt_ohne = (k.karte, k.P, k.A, k.K)
         if mit_knirschen:
             self._knirschen(k, v, "ohne")
+        v.locker_kraft = locker_kraft
+        zaehne = [t.V.mean(0) for t in self.anat.gruppe("zahn_uk") if int(t.name[-1]) >= 4]
+        v.locker["ref"] = k.gleichmaessig(kart["ohne"][1], zaehne, locker_kraft)
+        v.locker["ohne"] = k.locker(locker_kraft, self._offen(k))
         melden(0.6)
         if "mit" in kart:
             hart = HAERTE[material]
@@ -532,6 +551,7 @@ class Fall:
                 v.mit = k.auswerten(lage, akt, it, rest)
             if mit_knirschen:
                 self._knirschen(k, v, "mit")
+            v.locker["mit"] = k.locker(locker_kraft, offen)
             self._vergleichen(k, v)
         melden(1.0)
         return v
@@ -561,6 +581,24 @@ class Fall:
                 lage, _, _ = k.loesen(akt, lage, ziel=ziel, max_it=40)
                 lagen.append(lage.vektor())
             v.knirschen[(modus, zustand)] = (wege, np.array(lagen))
+
+    def kontaktbereich(self, e):
+        """Wo treffen die Zähne auf? (Anteil rechts, Bereich mit der meisten Kraft)"""
+        if len(e.kontaktkraft) == 0:
+            return 0.5, ""
+        zu = self.anat.gruppe("zahn_uk")
+        mitten = np.array([t.V.mean(0) for t in zu]) @ self.basis.Rb.T
+        nr = np.array([int(t.name[1:]) for t in zu])
+        B = e.kontakte @ self.basis.Rb.T
+        i = np.argmin(((B[:, None, :2] - mitten[None, :, :2]) ** 2).sum(2), axis=1)
+        z, kr = nr[i], e.kontaktkraft / e.kontaktkraft.sum()
+        rechts = float(kr[z // 10 == 4].sum())
+        gr = {}
+        for zahn, w in zip(z, kr):
+            art = "Schneide- und Eckzähnen" if zahn % 10 <= 3 else \
+                "vorderen Backenzähnen" if zahn % 10 <= 5 else "hinteren Backenzähnen"
+            gr[art] = gr.get(art, 0.0) + w
+        return rechts, max(gr, key=gr.get)
 
     def _vergleichen(self, k, v):
         a, b = v.ohne.lage, v.mit.lage

@@ -66,6 +66,21 @@ class StlTest(unittest.TestCase):
             self.assertEqual(pl.art_aus_name(n), a, n)
 
 
+class KitTest(unittest.TestCase):
+    def test_gleiche_versionen(self):
+        """Offline-Kit und requirements.txt müssen dieselben Paketversionen nennen."""
+        sys.path.insert(0, os.path.join(WURZEL, "offline_build_kit", "skripte"))
+        import pakete
+        with open(os.path.join(WURZEL, "requirements.txt"), encoding="utf-8") as f:
+            zeilen = [z.strip() for z in f if z.strip()]
+        for v in pakete.PY_VERSIONEN:
+            for z in zeilen:
+                paket, _, regel = z.partition(";")
+                neu = int(v.split(".")[1]) >= 12
+                if not regel or (">=" in regel) == neu:
+                    self.assertIn(paket.strip(), pakete.liste(v), v)
+
+
 class MechanikTest(unittest.TestCase):
     def test_drehung(self):
         w = np.array([0.3, -0.7, 0.2])
@@ -134,6 +149,31 @@ class FallTest(unittest.TestCase):
         self.assertAlmostEqual(halb.mit.bisskraft, 100, delta=3)
         gleich = f.simulieren(200.0, gleiche_kraft=False, mit_knirschen=False)
         np.testing.assert_allclose(gleich.mit.aktivierung, gleich.ohne.aktivierung)
+
+    def test_ueberlastung(self):
+        """Gleichmäßiger Biss: nichts auffällig. Hoher Zahn links: Gelenk rechts und Masseter links."""
+        v = self.fall(5).simulieren(250.0, mit_knirschen=False)
+        m, g = v.ueberlastung("ohne")
+        self.assertLess(max(g.max(), m[:12].max()), 0.20)
+        f = self.fall(6)
+        # beide Dateien im selben Koordinatensystem: gemeinsamer Biss wird übernommen
+        f.setze_scan("ok", lade("Beispiel_Oberkiefer_zu_hoher_Zahn"))
+        f.setze_scan("uk", self.u)
+        f.scans_platzieren()
+        self.assertEqual(f.biss_quelle, "Scan-Dateien")
+        f.schiene_platzieren()
+        v = f.simulieren(250.0, mit_knirschen=False)
+        for e in v.locker.values():
+            self.assertAlmostEqual(e.bisskraft, 40.0, delta=1.0)
+        m, g = v.ueberlastung("ohne")
+        self.assertGreater(g[0], 0.25)
+        self.assertGreater(m[1], 0.2)
+        self.assertGreater(m[1], m[0] + 0.2)
+        rechts, ort = f.kontaktbereich(v.locker["ohne"])
+        self.assertLess(rechts, 0.3)
+        self.assertEqual(ort, "hinteren Backenzähnen")
+        m, g = v.ueberlastung("mit")
+        self.assertLess(max(g.max(), m[:12].max()), 0.20)
 
     def test_nachstellen_nimmt_schiene_mit(self):
         f = self.fall(4)

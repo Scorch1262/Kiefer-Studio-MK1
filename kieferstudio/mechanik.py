@@ -15,6 +15,9 @@ from scipy import ndimage
 from .netz import flaechenpunkte
 
 LEER = 1e3
+STUETZE = 12.0      # Nachgiebigkeit der Zähne im Vergleichsbiss (N/mm³)
+HOECKER = 0.15      # Krümmung der Höcker im Vergleichsbiss (1/mm), entspricht rund 30° Höckerneigung
+MITAKTIV = 1.2      # Gewicht der gemeinsamen Aktivierung aller Schließmuskeln beim lockeren Biss
 
 
 # --------------------------------------------------------------------------- Drehungen
@@ -450,20 +453,115 @@ class Kiefer:
                 break
         return erg
 
-    def _wirkung(self, lage):
-        """dBisskraft/dAktivierung je Muskel im aktuellen Gleichgewicht."""
+    def locker(self, bisskraft, start=None, gelenkschutz=0.6):
+        """Lockeres Zubeißen: Wer hält den Kiefer, wenn nur leicht gebissen wird?
+
+        Gesucht ist die Aktivierung mit der kleinsten Summe aus Muskelanstrengung und
+        Gelenkbelastung (die beiden in Kiefermodellen üblichen Ziele „kleinste Muskelarbeit“
+        und „kleinste Gelenklast“), die genau die gewünschte Beißkraft ergibt. Stören einzelne
+        Zahnkontakte das Gleichgewicht, müssen dadurch bestimmte Muskeln oder ein Gelenk mehr tragen."""
+        from scipy.optimize import nnls
+        S = np.nonzero(self.schliesser)[0]
+        summe = self.fmax[S].sum()
+        a_n, p_n = 2.5 * bisskraft / summe, 0.42 * bisskraft
+        phi = np.sqrt(self.fmax[S] / summe) / a_n
+        g = np.sqrt(gelenkschutz / 2) / p_n
+        mit = np.full(len(S), MITAKTIV / np.sqrt(len(S)) / a_n)     # alle Schließer ziehen ähnlich stark mit
+        akt = np.where(self.schliesser, a_n, 0.0)
+        lage = start or Lage()
+        letzte = []
+        for runde in range(26):
+            lage, _, _ = self.loesen(akt, lage)
+            e = self.auswerten(lage, akt)
+            dq = self._antwort(lage)                       # 6 x Muskeln: Lageänderung je Aktivierung
+            dB = (self._dkraft(lage) @ dq)[S]
+            dP = (self._dgelenk(lage) @ dq)[:, S]
+            w = 300.0 / bisskraft
+            A = np.vstack([np.diag(mit), np.diag(phi), g * dP, w * dB[None]])
+            b = np.concatenate([mit * a_n, 0 * phi, -g * (np.array(e.gelenkdruck) - dP @ akt[S]),
+                                [w * (bisskraft - e.bisskraft + dB @ akt[S])]])
+            neu = np.zeros_like(akt)
+            neu[S] = np.minimum(nnls(A, b)[0], 1.0)
+            schritt = float(np.abs(neu - akt).max())
+            akt = akt + (0.6 if runde < 5 else 0.25) * (neu - akt)
+            if runde >= 10:
+                letzte.append(akt)
+            if runde > 3 and schritt < 0.02 * a_n:
+                letzte = [akt]
+                break
+        # Wechselnde Kontaktpunkte lassen die Lösung leicht pendeln – Mittel nehmen, Kraft genau einstellen
+        akt = np.mean(letzte, 0)
+        for _ in range(12):
+            lage, it, rest = self.loesen(akt, lage)
+            e = self.auswerten(lage, akt, it, rest)
+            if abs(e.bisskraft - bisskraft) < 0.01 * bisskraft:
+                break
+            akt = np.minimum(akt * np.clip(bisskraft / max(e.bisskraft, 0.1 * bisskraft), 0.7, 1.4), 1.0)
+        return e
+
+    def gleichmaessig(self, karte_uk, zahnmitten, bisskraft):
+        """Vergleichsbiss: gleiche Kraft, aber alle Seitenzähne tragen rechts und links gleichmäßig.
+
+        Dazu sitzt jeder Seitenzahn mit einem Höcker in einer passenden, etwas nachgiebigen Grube
+        (Neigung wie bei echten Höckern), der Biss ist also gut verzahnt und seitengleich."""
+        merk = self.karte, self.P, self.A, self.K
+        B = np.asarray(zahnmitten) @ self.Rb.T
+        X, Y = np.meshgrid(karte_uk.x0 + np.arange(karte_uk.H.shape[1]) * karte_uk.zelle,
+                           karte_uk.y0 + np.arange(karte_uk.H.shape[0]) * karte_uk.zelle)
+        H = np.full(karte_uk.H.shape, LEER)
+        P = []
+        for x, y, _ in B:
+            r = np.hypot(X - x, Y - y)
+            m = (r < 3.4) & karte_uk.gueltig()
+            if m.sum() < 40:
+                continue
+            z = float(np.quantile(karte_uk.H[m], 0.95))
+            H[r < 3.4] = z - HOECKER * r[r < 3.4] ** 2
+            q = r < 2.0
+            P.append(np.stack([X[q], Y[q], z - HOECKER * r[q] ** 2], 1))
+        if len(P) < 4:
+            return None
+        P = np.vstack(P)
+        self.karte = Hoehenkarte(karte_uk.x0, karte_uk.y0, karte_uk.zelle, H, False)
+        self.P = P @ self.Rb
+        self.A = np.full(len(P), karte_uk.zelle ** 2)
+        self.K = np.full(len(P), STUETZE)
+        try:
+            return self.locker(bisskraft)
+        finally:
+            self.karte, self.P, self.A, self.K = merk
+
+    def _antwort(self, lage):
+        """Lageänderung (6) je Einheit Aktivierung für alle Muskeln."""
         R, t = drehmatrix(lage.w), lage.t
         _, _, H = self._energie(R, t, None, None, False, None, 1.0)
         c2 = self.zentrum + t
-        i, d, n, X = self.kontakt(R, t)
-        k = self.K[i] * self.A[i]
-        J = np.hstack([n, np.cross(X - c2, n)])
-        dB = (J * k[:, None]).sum(0)
         XI = (self.I - self.zentrum) @ R.T + c2
         D = XI - self.O
         l = np.linalg.norm(D, axis=1)
         u = D / l[:, None]
         G = np.hstack([u, np.cross(XI - c2, u)]) * (self.fmax * kraft_laenge(l, self.l_opt, self.l_faser))[:, None]
         S = np.diag([1, 1, 1, 1 / 45, 1 / 45, 1 / 45])
-        Hs = S @ H @ S + np.eye(6) * 0.05
-        return -(G @ S) @ np.linalg.solve(Hs, S @ dB)
+        return -S @ np.linalg.solve(S @ H @ S + np.eye(6) * 0.05, S @ G.T)
+
+    def _dkraft(self, lage):
+        """Ableitung der Beißkraft nach der Lage."""
+        R, t = drehmatrix(lage.w), lage.t
+        i, _, n, X = self.kontakt(R, t)
+        k = self.K[i] * self.A[i]
+        return (np.hstack([n, np.cross(X - self.zentrum - t, n)]) * k[:, None]).sum(0)
+
+    def _dgelenk(self, lage):
+        """Ableitung des Gelenkdrucks (rechts, links) nach der Lage, numerisch."""
+        R, t = drehmatrix(lage.w), lage.t
+
+        def druck(q):
+            R2 = drehmatrix(q[3:]) @ R
+            return np.array([self.gelenk.auswerten(R2 @ (c - self.zentrum) + self.zentrum + t + q[:3] - c)[3]
+                             for c in self.kondylen])
+        h = np.array([1e-4] * 3 + [2e-6] * 3)
+        return np.stack([(druck(h[i] * np.eye(6)[i]) - druck(-h[i] * np.eye(6)[i])) / (2 * h[i]) for i in range(6)], 1)
+
+    def _wirkung(self, lage):
+        """dBisskraft/dAktivierung je Muskel im aktuellen Gleichgewicht."""
+        return self._dkraft(lage) @ self._antwort(lage)

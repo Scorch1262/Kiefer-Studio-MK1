@@ -42,6 +42,7 @@ uniform vec3 uFarbe0, uFarbe1, uFarbe2, uAuge, uRechts, uOben; uniform float uAl
 uniform int uMuskel, uKontakt; uniform mat3 uRb; uniform mat4 uMandInv; uniform sampler2D uKarte;
 uniform vec4 uKarteG;                      // x0, y0, Zelle, Schwelle
 uniform vec2 uKarteN; uniform float uInnen, uSchatten;
+uniform float uGlut0, uGlut1, uGlut2, uGelenkS, uGelenkR; uniform vec3 uGelenkP, uGelenkF;
 void main(){
   vec3 N=normalize(vNor), V=normalize(uAuge-vPos);
   bool hinten=dot(N,V)<0.0; if(hinten) N=-N;
@@ -71,8 +72,13 @@ void main(){
   vec3 umg=mix(vec3(0.13,0.125,0.13),vec3(0.27,0.28,0.30),0.5+0.5*dot(N,uOben));
   float sp=pow(max(dot(N,normalize(L1+V)),0.0),42.0)*uGlanz;
   float fr=pow(1.0-kopf,3.0);
+  float glut=0.0;
+  if(uMuskel==1) glut=uGlut0*vTeil.x+uGlut1*vTeil.y+uGlut2*vTeil.z;
+  float gel=(uMuskel==0)?smoothstep(uGelenkR,uGelenkR*0.40,distance(vPos,uGelenkP))*uGelenkS:0.0;
+  c=mix(c,uGelenkF,gel*0.85); glut=max(glut,gel);
   vec3 f=c*(licht*mix(1.0,ao,0.55)+umg*ao*1.15)+vec3(1.0,0.97,0.92)*sp*ao+vec3(0.45,0.62,0.68)*fr*uRand*ao;
-  float a=uAlpha; if(uAlpha<0.995) a=clamp(uAlpha+fr*0.45,0.0,1.0);
+  f+=c*glut*(0.30+0.55*fr);
+  float a=uAlpha; if(uAlpha<0.995) a=max(clamp(uAlpha+fr*0.45,0.0,1.0),gel*0.92);
   aus=vec4(pow(f,vec3(0.92)),a);
 }"""
 
@@ -118,6 +124,12 @@ class Bild:
     bauch: np.ndarray = None         # Vorwölbung in mm
     titel: str = ""
     marken: list = field(default_factory=list)       # [(Punkt, Text, Farbe)]
+    spiegeln: bool = False           # Kamera spiegelbildlich (Blick auf die andere Seite)
+    sicht: dict = None               # Deckkraft je Gruppe, ersetzt die Einstellungen
+    deckung: np.ndarray = None       # Deckkraft je Muskel
+    glut: np.ndarray = None          # Leuchten je Muskel
+    gelenk: tuple = None             # (Punkt, Farbe, Stärke, Radius) des hervorgehobenen Gelenks
+    liste: list = None               # gestapelte Beschriftung [(Punkt, Text, Farbe)]
 
 
 class Kamera:
@@ -125,6 +137,11 @@ class Kamera:
         self.ziel = np.array([0.0, 18.0, 4.0])
         self.abstand = 610.0
         self.gier, self.nick = 52.0, 1.0         # Grad; 0 = von vorn, + = von rechts
+
+    def gespiegelt(self):
+        k = Kamera()
+        k.setzen(self.vektor() * [-1, 1, 1, 1, -1, 1])
+        return k
 
     def vektor(self):
         return np.concatenate([self.ziel, [self.abstand, self.gier, self.nick]])
@@ -167,6 +184,7 @@ BLICKE = {
     "kauflaeche": ("Kaufläche", [0, 60, -46, 235, 180, 80]),
     "unten": ("Unten", [0, 40, -30, 420, 0, -62]),
 }
+BLICK_LAST = [0, 16, -8, 470, 80, 2]      # Seitenansicht für „Überlastung“ (zweites Bild gespiegelt)
 
 
 class Ansicht3D(QOpenGLWidget):
@@ -198,12 +216,14 @@ class Ansicht3D(QOpenGLWidget):
         self.g = None
         self._fbo = self._fbo_tiefe = None
         self._maus = None
+        self._vz = 1
         self._ziel = None
         self._uhr = QElapsedTimer()
         self._kamtimer = QTimer(self)
         self._kamtimer.setInterval(16)
         self._kamtimer.timeout.connect(self._kamera_schritt)
         self.drop_aktiv = False
+        self.zeilen = 1                       # Teilfenster in so vielen Reihen
         self.nur_uk = False                   # Blick „Kaufläche“: nur der Unterkiefer
 
     # ------------------------------------------------------------------ Inhalte
@@ -362,15 +382,19 @@ class Ansicht3D(QOpenGLWidget):
         g.glEnable(0x0B71)                    # GL_DEPTH_TEST
         g.glDepthFunc(0x0203)                 # GL_LEQUAL
         g.glDisable(0x0B44)
-        n = len(self.bilder)
+        zeilen = max(1, min(self.zeilen, len(self.bilder)))
+        n = -(-len(self.bilder) // zeilen)
         self._teile = []
         for i, bild in enumerate(self.bilder):
-            x0, x1 = W * i // n, W * (i + 1) // n
-            g.glViewport(x0, 0, x1 - x0, H)
-            VP, auge = self.kam.matrix((x1 - x0) / H)
-            self._teile.append((x0 / r, (x1 - x0) / r, VP))
+            sp, ze = i % n, i // n
+            x0, x1 = W * sp // n, W * (sp + 1) // n
+            y0, y1 = H * ze // zeilen, H * (ze + 1) // zeilen           # von oben gezählt
+            g.glViewport(x0, H - y1, x1 - x0, y1 - y0)
+            kam = self.kam.gespiegelt() if bild.spiegeln else self.kam
+            VP, auge = kam.matrix((x1 - x0) / (y1 - y0))
+            self._teile.append((x0 / r, y0 / r, (x1 - x0) / r, (y1 - y0) / r, VP))
             if self.objekte:
-                self._zeichne(bild, VP, auge, QRect(x0, 0, x1 - x0, H))
+                self._zeichne(bild, VP, auge, QRect(x0, H - y1, x1 - x0, y1 - y0), kam)
         self.prog.release()
         g.glDisable(0x0BE2)
         g.glDisable(0x0B71)
@@ -384,10 +408,10 @@ class Ansicht3D(QOpenGLWidget):
         self._ueberlagern(p)
         p.end()
 
-    def _zeichne(self, bild, VP, auge, feld):
+    def _zeichne(self, bild, VP, auge, feld, kam):
         g, z = self.g, bild.zustand
         self.prog.bind()
-        _, rechts, oben = self.kam.achsen()
+        _, rechts, oben = kam.achsen()
         self._m4("uVP", VP)
         self._v3("uAuge", auge)
         self._v3("uRechts", rechts)
@@ -409,7 +433,9 @@ class Ansicht3D(QOpenGLWidget):
         def alpha(o):
             if self.nur_uk and (o.art in ("fest", "muskel") or (o.art == "schiene" and self.schiene_kiefer == "ok")):
                 return 0.0
-            a = self.sicht.get(o.gruppe, 1.0)
+            a = (bild.sicht or self.sicht).get(o.gruppe, 1.0)
+            if o.muskel is not None and bild.deckung is not None:
+                a *= max(bild.deckung[i] for i in o.muskel)
             return a * schiene_da if o.gruppe == "schiene" else a
 
         def eines(o, a, mat=None, farbe=None, ohne_kontakt=False):
@@ -419,6 +445,12 @@ class Ansicht3D(QOpenGLWidget):
             self._f("uGlanz", o.glanz)
             self._f("uRand", 0.55 if o.gruppe == "schiene" else 0.16)
             self._f("uInnen", o.innen)
+            gs = 0.0 if bild.gelenk is None or farbe else bild.gelenk[2]
+            self._f("uGelenkS", gs)
+            if gs > 0:
+                self._v3("uGelenkP", bild.gelenk[0])
+                self._v3("uGelenkF", bild.gelenk[1])
+                self._f("uGelenkR", bild.gelenk[3])
             f = [farbe or o.farbe, farbe or o.farbe2, farbe or o.farbe]
             self._f("uSchatten", 0.0 if farbe else 1.0)
             if o.muskel is not None and bild.farben is not None:
@@ -429,6 +461,9 @@ class Ansicht3D(QOpenGLWidget):
                 if o.muskel is not None and bild.bauch is not None and o.muskel[i] is not None:
                     b = bild.bauch[o.muskel[i]]
                 self._f(f"uBauch{i}", b)
+                if o.art == "muskel":
+                    gl = bild.glut[o.muskel[i]] if o.muskel is not None and bild.glut is not None else 0.0
+                    self._f(f"uGlut{i}", gl)
             t = self._tex.get((kontakt, o.kontakt)) if (o.kontakt and kontakt and not ohne_kontakt) else None
             self._i("uKontakt", o.kontakt if t else 0)
             if t:
@@ -489,9 +524,9 @@ class Ansicht3D(QOpenGLWidget):
     # ------------------------------------------------------------------ Überlagerung
     def _ueberlagern(self, p):
         W, H = self.width(), self.height()
-        for i, (x0, b, VP) in enumerate(self._teile):
+        for i, (x0, y0, b, h, VP) in enumerate(self._teile):
             bild = self.bilder[i]
-            feld = QRectF(x0 + 8, 8, b - 16, H - 16)
+            feld = QRectF(x0 + 8, y0 + 8, b - 16, h - 16)
             T.hud_ecken(p, feld)
             if bild.titel:
                 f = QFont(self.font())
@@ -502,9 +537,9 @@ class Ansicht3D(QOpenGLWidget):
                 br = p.fontMetrics().horizontalAdvance(bild.titel) + 20
                 p.setPen(Qt.NoPen)
                 p.setBrush(T.farbe(T.FELD, 200))
-                p.drawRoundedRect(QRectF(x0 + 16, 15, br, 24), 5, 5)
-                p.setPen(QColor(T.AMBER if bild.titel.startswith("MIT") else T.TEXT))
-                p.drawText(QRectF(x0 + 26, 15, br, 24), Qt.AlignLeft | Qt.AlignVCenter, bild.titel)
+                p.drawRoundedRect(QRectF(x0 + 16, y0 + 15, br, 24), 5, 5)
+                p.setPen(QColor(T.AMBER if "MIT SCHIENE" in bild.titel else T.TEXT))
+                p.drawText(QRectF(x0 + 26, y0 + 15, br, 24), Qt.AlignLeft | Qt.AlignVCenter, bild.titel)
             z = bild.zustand
             if z is not None and z.text:
                 f = QFont(self.font())
@@ -512,18 +547,23 @@ class Ansicht3D(QOpenGLWidget):
                 f.setBold(True)
                 p.setFont(f)
                 bx = p.fontMetrics().horizontalAdvance(z.text) + 28
-                rr = QRectF(x0 + (b - bx) / 2, H - 58, bx, 30)
+                rr = QRectF(x0 + (b - bx) / 2, y0 + h - 58, bx, 30)
                 p.setPen(QPen(QColor(T.LINIE2), 1))
                 p.setBrush(T.farbe(T.KARTE, 225))
                 p.drawRoundedRect(rr, 6, 6)
                 p.setPen(QColor(T.TEXT))
                 p.drawText(rr, Qt.AlignCenter, z.text)
             for punkt, text, fw in bild.marken:
-                self._marke(p, VP, x0, b, H, punkt, text, fw)
+                self._marke(p, VP, x0, y0, b, h, punkt, text, fw)
+            if bild.liste is not None:
+                self._liste(p, VP, x0, y0, b, h, bild)
         if len(self.bilder) > 1:
             p.setPen(QPen(QColor(T.LINIE2), 1))
-            for x0, _b, _ in self._teile[1:]:
-                p.drawLine(QPointF(x0, 0), QPointF(x0, H))
+            for x0, y0, b, h, _ in self._teile:
+                if x0 > 0:
+                    p.drawLine(QPointF(x0, y0), QPointF(x0, y0 + h))
+                if y0 > 0:
+                    p.drawLine(QPointF(x0, y0), QPointF(x0 + b, y0))
         if self.legende:
             self._legende(p)
         if self.hinweis:
@@ -537,12 +577,12 @@ class Ansicht3D(QOpenGLWidget):
             p.setBrush(T.farbe(T.AMBER, 22))
             p.drawRoundedRect(QRectF(16, 16, W - 32, H - 32), 10, 10)
 
-    def _marke(self, p, VP, x0, b, H, punkt, text, fw):
+    def _marke(self, p, VP, x0, y0, b, h, punkt, text, fw):
         q = VP @ np.append(punkt, 1.0)
         if q[3] <= 0:
             return
-        x, y = x0 + (q[0] / q[3] * .5 + .5) * b, (.5 - q[1] / q[3] * .5) * H
-        if not (x0 < x < x0 + b and 0 < y < H):
+        x, y = x0 + (q[0] / q[3] * .5 + .5) * b, y0 + (.5 - q[1] / q[3] * .5) * h
+        if not (x0 < x < x0 + b and y0 < y < y0 + h):
             return
         f = QFont("Consolas")
         f.setStyleHint(QFont.Monospace)
@@ -563,6 +603,41 @@ class Ansicht3D(QOpenGLWidget):
         p.drawRoundedRect(r, 4, 4)
         p.setPen(QColor(fw))
         p.drawText(r, Qt.AlignCenter, text)
+
+    def _liste(self, p, VP, x0, y0, b, h, bild):
+        """Beschriftungen untereinander am hinteren Bildrand, mit Linie zum jeweiligen Teil."""
+        f = QFont(self.font())
+        f.setPointSizeF(9)
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        orte = []
+        for punkt, text, fw in bild.liste:
+            if punkt is None:
+                orte.append((1e9, None, text, fw))
+                continue
+            q = VP @ np.append(punkt, 1.0)
+            if q[3] > 0:
+                o = QPointF(x0 + (q[0] / q[3] * .5 + .5) * b, y0 + (.5 - q[1] / q[3] * .5) * h)
+                orte.append((o.y(), o, text, fw))
+        orte.sort(key=lambda o: o[0])
+        hoehe = 25
+        y = max(y0 + 0.62 * h, y0 + 50)
+        y = min(y, y0 + h - 66 - hoehe * len(orte))
+        for _, o, text, fw in orte:
+            br = fm.horizontalAdvance(text) + 16
+            r = QRectF(x0 + b - 18 - br if bild.spiegeln else x0 + 18, y, br, 21)
+            if o is not None:
+                p.setPen(QPen(QColor(fw), 1.2))
+                p.drawLine(QPointF(r.left() if bild.spiegeln else r.right(), r.center().y()), o)
+                p.setBrush(QColor(fw))
+                p.drawEllipse(o, 2.6, 2.6)
+            p.setPen(QPen(QColor(fw), 1.2))
+            p.setBrush(T.farbe(T.KARTE, 235))
+            p.drawRoundedRect(r, 4, 4)
+            p.setPen(QColor(fw))
+            p.drawText(r, Qt.AlignCenter, text)
+            y += hoehe
 
     def _legende(self, p):
         titel, stufen = self.legende
@@ -596,7 +671,7 @@ class Ansicht3D(QOpenGLWidget):
 
     # ------------------------------------------------------------------ Kamera/Maus
     def blick(self, schluessel, sofort=False):
-        v = np.array(BLICKE[schluessel][1], float)
+        v = np.array(BLICK_LAST if schluessel == "last" else BLICKE[schluessel][1], float)
         self.nur_uk = schluessel == "kauflaeche"
         a = self.kam.vektor()
         v[4] = a[4] + (v[4] - a[4] + 180) % 360 - 180        # kürzester Weg
@@ -616,14 +691,22 @@ class Ansicht3D(QOpenGLWidget):
             self._kamtimer.stop()
         self.update()
 
+    def _spiegelbild(self, pos):
+        for (x0, y0, b, h, _), bild in zip(getattr(self, "_teile", []), self.bilder):
+            if x0 <= pos.x() < x0 + b and y0 <= pos.y() < y0 + h:
+                return -1 if bild.spiegeln else 1
+        return 1
+
     def mousePressEvent(self, e):
         self._maus = e.position()
+        self._vz = self._spiegelbild(e.position())
         self._kamtimer.stop()
 
     def mouseMoveEvent(self, e):
         if self._maus is None:
             return
         d = e.position() - self._maus
+        d.setX(d.x() * self._vz)
         self._maus = e.position()
         schieben = e.buttons() & (Qt.RightButton | Qt.MiddleButton) or e.modifiers() & Qt.ShiftModifier
         if schieben:

@@ -9,14 +9,15 @@ import numpy as np
 from PySide6.QtCore import QElapsedTimer, QProcess, QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar,
+                               QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
 from . import APP_NAME, __version__
 from . import thema as T
 from .anatomie import MUSKELN, Anatomie, datenordner, muskel_index
 from .ansicht3d import BLICKE, Ansicht3D, Bild, Objekt, hohlschattierung
-from .bausteine import DateiKachel, GelenkDiagramm, Karte, Kennzahl, KontaktBild, MuskelBalken, zahl
+from .bausteine import (DateiKachel, GelenkDiagramm, Karte, Kennzahl, KontaktBild, LastTabelle, MuskelBalken,
+                        last_farbe, zahl)
 from .bewegung import DAUER, PROGRAMME, Bewegung
 from .fall import NAME, Fall, Meldung, PlatzierungsFehler
 from .mechanik import Lage
@@ -42,6 +43,14 @@ SPANNUNG = [(0.0, (0.40, 0.20, 0.20)), (0.30, (0.66, 0.20, 0.18)), (0.60, (0.92,
             (0.85, (1.0, 0.70, 0.28)), (1.0, (1.0, 0.92, 0.62))]
 UNTERSCHIED = [(0.0, (0.13, 0.86, 0.78)), (0.5, (0.45, 0.33, 0.33)), (1.0, (1.0, 0.42, 0.16))]
 SPANN_MAX, DEHN_MAX = 0.80, 0.15
+# Ansicht „Überlastung“: Knochen durchscheinend, damit Gelenke und innere Muskeln sichtbar sind
+SICHT_LAST = {"schaedel": 0.20, "mandibula": 0.36, "zahnfleisch": 0.45, "muskel": 1.0, "schiene": 0.72,
+              "mundboden": 0.0, "zaehne": 1.0}
+KURZ = {"Pterygoideus medialis": "Pterygoideus med.", "Masseter, oberflächlich": "Masseter, oberfl."}
+
+
+def _hex(fw):
+    return "#" + "".join(f"{int(round(255 * min(max(c, 0), 1))):02X}" for c in fw)
 
 
 # --------------------------------------------------------------------------- Hintergrundarbeit
@@ -321,9 +330,12 @@ class Hauptfenster(QMainWindow):
         k.inhalt.addLayout(h)
         h = QHBoxLayout()
         h.setSpacing(6)
-        self.b_bsp = QPushButton("Beispiel laden")
+        self.b_bsp = QPushButton("Beispiel")
         self.b_bsp.setToolTip("Künstliche Beispiel-Scans mit Knirschschiene laden (keine Patientendaten)")
-        self.b_bsp.clicked.connect(self.beispiel)
+        m = QMenu(self.b_bsp)
+        m.addAction("Gleichmäßiger Biss", lambda: self.beispiel(False))
+        m.addAction("Zu hoher Zahn oben links (Überlastung)", lambda: self.beispiel(True))
+        self.b_bsp.setMenu(m)
         self.b_tausch = QPushButton("Ober/Unter tauschen")
         self.b_tausch.clicked.connect(self._tauschen)
         h.addWidget(self.b_bsp, 1)
@@ -520,6 +532,29 @@ class Hauptfenster(QMainWindow):
         self.l_text.setObjectName("gedaempft")
         k.inhalt.addWidget(self.l_text)
         erg = k
+        # ---- Lockeres Zubeißen (nur in der Ansicht „Überlastung“)
+        k = Karte("Überlastung bei lockerem Zubeißen")
+        self.l_last = QLabel("")
+        self.l_last.setWordWrap(True)
+        self.l_last.setTextFormat(Qt.RichText)
+        k.inhalt.addWidget(self.l_last)
+        self.lt = LastTabelle()
+        k.inhalt.addWidget(self.lt)
+        l, self.r_locker = self._regler("Lockere Beißkraft", 15, 100, 40, lambda x: f"{x} N",
+                                        "Gesamtkraft auf allen Zähnen beim leichten Schließen")
+        self.r_locker.valueChanged.connect(lambda: self.sim_verz.start())
+        k.inhalt.addLayout(l)
+        l, self.r_schwelle = self._regler("Hervorheben ab", 5, 60, 20, lambda x: f"+{x} %",
+                                          "Ab dieser Mehrbelastung wird ein Muskel oder Gelenk eingefärbt")
+        self.r_schwelle.valueChanged.connect(self._last_zeigen)
+        k.inhalt.addLayout(l)
+        h = QLabel("Verglichen wird mit einem gleichmäßigen, gut verzahnten Biss bei derselben Kraft. Das ist ein "
+                   "Rechenwert des Modells, kein Befund.")
+        h.setObjectName("klein")
+        h.setWordWrap(True)
+        k.inhalt.addWidget(h)
+        k.setVisible(False)
+        self.karten_last = k
         k = Karte("Muskeln")
         self.l_muskel = QLabel("")
         self.l_muskel.setObjectName("klein")
@@ -560,7 +595,8 @@ class Hauptfenster(QMainWindow):
         self.h_sockel.toggled.connect(self._sockel)
         for w in (self.h_kontakt, self.h_boden, self.h_werte, self.h_geist, self.h_sockel):
             k.inhalt.addWidget(w)
-        return self._spalte(330, [erg, mus, gel, kon, k])
+        self.karten_biss = [erg, mus, gel, kon]
+        return self._spalte(330, [self.karten_last, erg, mus, gel, kon, k])
 
     # ------------------------------------------------------------------ Dateien
     def _ordner(self):
@@ -594,10 +630,12 @@ class Hauptfenster(QMainWindow):
         if ziel:
             self.lade(ziel)
 
-    def beispiel(self):
+    def beispiel(self, fruehkontakt=False):
         o = os.path.join(datenordner(), "beispiele")
         self._sitz_setzen("ok")
-        self.lade({"ok": os.path.join(o, "Beispiel_Oberkiefer.stl"), "uk": os.path.join(o, "Beispiel_Unterkiefer.stl"),
+        self._nach_laden = "ueberlastung" if fruehkontakt else None
+        self.lade({"ok": os.path.join(o, "Beispiel_Oberkiefer_zu_hoher_Zahn.stl" if fruehkontakt
+                                      else "Beispiel_Oberkiefer.stl"), "uk": os.path.join(o, "Beispiel_Unterkiefer.stl"),
                    "schiene": os.path.join(o, "Beispiel_Knirschschiene_Oberkiefer.stl")}, merken=False)
 
     def lade(self, dateien, merken=True):
@@ -732,7 +770,8 @@ class Hauptfenster(QMainWindow):
 
     def _lies_sim(self):
         self._sw = dict(beisskraft=float(self.r_kraft.value()), gleiche_kraft=self.c_vergl.currentIndex() == 0,
-                        material=self.c_mat.currentData(), entspannung=self.r_ent.value() / 100)
+                        material=self.c_mat.currentData(), entspannung=self.r_ent.value() / 100,
+                        locker_kraft=float(self.r_locker.value()))
         return self._sw
 
     def _simulieren(self, karten_neu):
@@ -808,6 +847,12 @@ class Hauptfenster(QMainWindow):
             if self.prog.checkedButton().property("k") == "einsetzen":
                 self.prog_knopf["pressen"].setChecked(True)
             self.var_knopf["ohne"].setChecked(True)
+        ziel, self._nach_laden = getattr(self, "_nach_laden", None), None
+        if ziel and self.v.mit is not None:
+            self.prog_knopf[ziel].setChecked(True)
+            self.var_knopf["geteilt"].setChecked(True)
+            self.zeit = 0.0
+        self._last_ansicht()
         self._ergebnis()
         self._schalter()
         self._melde("Fertig berechnet")
@@ -836,7 +881,7 @@ class Hauptfenster(QMainWindow):
         self.h_sockel.setEnabled(frei and scans)
         self.h_geist.setEnabled(mit)
         self.ansicht.hinweis = "" if scans or self.fall.schiene is not None else \
-            "Ober- und Unterkiefer-Scan (.stl) hierher ziehen – oder links „Beispiel laden“"
+            "Ober- und Unterkiefer-Scan (.stl) hierher ziehen – oder links ein „Beispiel“ laden"
         s = self.fein_teil.currentData()
         da = self.fall.schiene is not None if s == "schiene" else self.fall.scan[s] is not None
         for f in self.fein + [self.b_fein0]:
@@ -914,6 +959,7 @@ class Hauptfenster(QMainWindow):
             t += f" Mehr als {v.ohne.bisskraft:.0f} N schafft die Modellmuskulatur in diesem Biss nicht."
         self.l_text.setText(t)
         self._muskel_tabelle()
+        self._last_zeigen()
         self.gd.setze(k.gelenk, v.ohne.gelenkweg, mit.gelenkweg if mit else None)
         Rb = k.Rb
         U, _ = self.karten["ohne"][1].punkte(9)
@@ -972,8 +1018,109 @@ class Hauptfenster(QMainWindow):
     # ------------------------------------------------------------------ Animation
     def _programm_gewechselt(self):
         self.zeit = 0.0
+        self._last_ansicht()
         self._schalter()
         self._zeichnen(True)
+
+    def _last_ansicht(self):
+        """Umschalten auf/von „Überlastung“: eigene Karte rechts und Seitenansicht beider Seiten."""
+        an = self.prog.checkedButton().property("k") == "ueberlastung"
+        if an == self.karten_last.isVisibleTo(self):
+            return
+        self.karten_last.setVisible(an)
+        for k in self.karten_biss:
+            k.setVisible(not an)
+        self.c_farbe.setEnabled(not an)
+        if an:
+            self._kam_vorher = self.ansicht.kam.vektor()
+            self.ansicht.blick("last", True)
+        elif getattr(self, "_kam_vorher", None) is not None:
+            self.ansicht.nur_uk = False
+            self.ansicht.kam.setzen(self._kam_vorher)
+
+    def _last_zeigen(self):
+        """Tabelle und Text der Überlastung füllen."""
+        if self.v is None:
+            return
+        v, s = self.v, self.r_schwelle.value() / 100
+        da = [(z, n, v.ueberlastung(z)) for z, n in (("ohne", "Ohne Schiene"), ("mit", "Mit Schiene"))]
+        da = [x for x in da if x[2] is not None]
+        if not da:
+            self.l_last.setText("Für diesen Biss lässt sich kein Vergleich berechnen (zu wenige Seitenzähne).")
+            self.lt.setze([], [], s)
+            return
+        zeilen = [("Kiefergelenk", [w for _, _, (_, g) in da for w in g])]
+        for i in range(6):
+            n = MUSKELN[i][1]
+            zeilen.append((KURZ.get(n, n), [w for _, _, (m, _) in da for w in m[2 * i:2 * i + 2]]))
+        self.lt.setze(zeilen, [n for _, n, _ in da], s)
+        saetze = []
+        for z, n, (m, g) in da:
+            teile = [(w, f"Kiefergelenk {seite}") for w, seite in zip(g, ("rechts", "links")) if w >= s]
+            teile += [(m[2 * i + j], f"{MUSKELN[i][1]} {seite}") for i in range(6)
+                      for j, seite in enumerate(("rechts", "links")) if m[2 * i + j] >= s]
+            teile.sort(key=lambda t: -t[0])
+            if teile:
+                liste = ", ".join(f'<span style="color:{T.AMBER}">{t} ({zahl(w * 100, 0, True)} %)</span>' for w, t in teile)
+                satz = f"<b>{n}:</b> übermäßig belastet sind {liste}." if len(teile) > 1 else \
+                    f"<b>{n}:</b> übermäßig belastet ist {liste}."
+                r, ort = self.fall.kontaktbereich(v.locker[z])
+                if max(r, 1 - r) > 0.62:
+                    satz += f" Die Zähne treffen vor allem {'rechts' if r > 0.5 else 'links'} auf " \
+                            f"({zahl(max(r, 1 - r) * 100, 0)} % der Kraft), meist an den {ort}."
+            else:
+                satz = f'<b>{n}:</b> <span style="color:{T.TEAL}">nichts liegt über der Schwelle.</span>'
+            saetze.append(satz)
+        self.l_last.setText("<br><br>".join(saetze))
+        self._zeichnen(True)
+
+    def _last_bilder(self, var):
+        """Zwei Bilder (rechte/linke Seite) je Zustand mit hervorgehobenen Gelenken und Muskeln."""
+        k, v, s = self.fall.k, self.v, self.r_schwelle.value() / 100
+        anat = self.fall.anat
+        bilder = []
+        # Die Deckkraft-Regler wirken auch hier, nur ausgehend von durchscheinenden Knochen
+        regler = {g: r.value() / 100 for g, r in self.r_sicht.items() if g != "schiene"}
+        sicht = {g: a * regler.get(g, 1.0) for g, a in SICHT_LAST.items()}
+        sicht["schiene"] = self.r_sicht["schiene"].value() / 100
+        for vn in (["ohne", "mit"] if var == "geteilt" else [var]):
+            z = self.bew.zustand("ueberlastung", self.zeit, vn)
+            u = v.ueberlastung(vn)
+            L = Lage.aus(z.lage)
+            n = len(k.muskeln)
+            for seite, kurz, lang in ((0, "R", "RECHTE SEITE"), (1, "L", "LINKE SEITE")):
+                farben = np.tile([0.44, 0.33, 0.34], (n, 1))
+                deck, glut, liste = np.zeros(n), np.zeros(n), []
+                for i, m in enumerate(k.muskeln):
+                    if m.seite != kurz or i >= 12:
+                        continue
+                    deck[i] = 0.30
+                    fw = last_farbe(u[0][i], s) if u is not None else None
+                    if fw is not None:
+                        x = z.leuchten
+                        farben[i] = farben[i] * (1 - x) + np.array(fw) * x
+                        deck[i], glut[i] = 0.30 + 0.70 * min(1.0, x * 1.3), 0.9 * x
+                        if x > 0.3:
+                            p = m.ursprung * 0.55 + L.anwenden(m.ansatz, k.zentrum) * 0.45
+                            p = p + np.array([6.0 if kurz == "R" else -6.0, 0, 0])
+                            liste.append((p, f"{MUSKELN[i // 2][1]} {zahl(u[0][i] * 100, 0, True)} %", _hex(fw)))
+                c = L.anwenden(k.kondylen[seite], k.zentrum)
+                gelenk = None
+                if u is not None:
+                    fw = last_farbe(u[1][seite], s)
+                    hell = fw or (0.21, 0.82, 0.73)
+                    gelenk = (c, hell, z.leuchten if fw else 0.45 * min(1.0, z.leuchten), 15.0 * anat.skala)
+                    if z.leuchten > 0.3:
+                        liste.append((c, f"Kiefergelenk {zahl(u[1][seite] * 100, 0, True)} %",
+                                      _hex(fw) if fw else T.TEAL))
+                    if len(liste) == 1 and fw is None and z.leuchten > 0.3:
+                        liste.append((None, "Nichts überlastet", T.TEAL))
+                lam = z.laenge / k.l_ruhe
+                bauch = 1.7 * z.akt * k.schliesser + (1 / np.sqrt(np.maximum(lam, 0.5)) - 1) * 7.0
+                titel = lang + {"ohne": " · OHNE SCHIENE", "mit": " · MIT SCHIENE"}[vn]
+                bilder.append(Bild(z, farben, bauch, titel, [], spiegeln=seite == 1, sicht=sicht, deckung=deck,
+                                   glut=glut, gelenk=gelenk, liste=liste))
+        return bilder
 
     def _abspielen(self):
         self.laeuft = not self.laeuft
@@ -1027,6 +1174,15 @@ class Hauptfenster(QMainWindow):
         prog = self.prog.checkedButton().property("k")
         var = self.var.checkedButton().property("k")
         d = DAUER[prog]
+        self.ansicht.zeilen = 1
+        if prog == "ueberlastung":
+            self.ansicht.zeilen = 2 if var == "geteilt" else 1
+            self.ansicht.bilder = self._last_bilder(var)
+            self.ansicht.legende = None
+            self.ansicht.update()
+            if not self.r_zeit.isSliderDown():
+                self.r_zeit.setValue(int(1000 * (self.zeit % d) / d))
+            return
         if prog == "einsetzen":
             liste = ["mit"]
         else:
@@ -1154,6 +1310,14 @@ class Hauptfenster(QMainWindow):
             r(n + ": Kraft", "N", v.ohne.muskelkraft[i], mit and mit.muskelkraft[i])
             r(n + ": Aktivierung", "%", v.ohne.aktivierung[i] * 100, mit and mit.aktivierung[i] * 100)
             r(n + ": Länge", "mm", v.ohne.muskellaenge[i], mit and mit.muskellaenge[i], 2)
+        a, b = v.ueberlastung("ohne"), v.ueberlastung("mit")
+        if a is not None:
+            r("Lockeres Zubeißen: Beißkraft", "N", v.locker_kraft, v.locker_kraft if b else None)
+            for i, s in enumerate(("rechts", "links")):
+                r(f"Lockeres Zubeißen: Mehrbelastung Kiefergelenk {s}", "%", a[1][i] * 100, b[1][i] * 100 if b else None)
+            for i, m in enumerate(k.muskeln[:12]):
+                r(f"Lockeres Zubeißen: Mehrbelastung {m.name} {'rechts' if m.seite == 'R' else 'links'}", "%",
+                  a[0][i] * 100, b[0][i] * 100 if b else None)
         return z
 
     def werte_speichern(self):

@@ -249,6 +249,66 @@ class MuskelBalken(QWidget):
             QToolTip.showText(e.globalPosition().toPoint(), self.zeilen[i][4], self)
 
 
+def last_farbe(x, schwelle):
+    """Farbe für eine Mehrbelastung: unauffällig, ab der Schwelle Amber, bei +50 Punkten darüber Rot."""
+    if x < schwelle:
+        return None
+    t = float(np.clip((x - schwelle) / 0.5, 0, 1))
+    a, b = np.array([1.0, 0.72, 0.30]), np.array([1.0, 0.25, 0.20])
+    return tuple(a * (1 - t) + b * t)
+
+
+class LastTabelle(QWidget):
+    """Mehrbelastung beim lockeren Zubeißen als Tabelle: Zeilen = Gelenk/Muskeln, Spalten = Seite."""
+    ZEILE = 25
+
+    def __init__(self, eltern=None):
+        super().__init__(eltern)
+        self.zeilen, self.gruppen, self.schwelle = [], [], 0.2
+
+    def setze(self, zeilen, gruppen, schwelle):
+        """zeilen: [(Name, [Werte])], gruppen: ['Ohne Schiene', ...], je Gruppe zwei Spalten (R, L)."""
+        self.zeilen, self.gruppen, self.schwelle = zeilen, gruppen, schwelle
+        self.setFixedHeight(38 + self.ZEILE * len(zeilen))
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        n = max(1, 2 * len(self.gruppen))
+        W = self.width()
+        b = min(50.0, (W - 122) / n)
+        x0 = W - n * b
+        f = QFont(self.font())
+        f.setPointSizeF(8)
+        p.setFont(f)
+        p.setPen(QColor(T.GEDAEMPFT))
+        for i, g in enumerate(self.gruppen):
+            p.drawText(QRectF(x0 + 2 * i * b, 0, 2 * b, 15), Qt.AlignCenter, g)
+            for j, s in enumerate(("rechts", "links")):
+                p.drawText(QRectF(x0 + (2 * i + j) * b, 16, b, 15), Qt.AlignCenter, s)
+        m = QFont("Consolas")
+        m.setStyleHint(QFont.Monospace)
+        m.setPointSizeF(8.5)
+        t = QFont(self.font())
+        t.setPointSizeF(8.5)
+        for z, (name, werte) in enumerate(self.zeilen):
+            y = 36 + z * self.ZEILE
+            p.setFont(t)
+            p.setPen(QColor(T.TEXT))
+            p.drawText(QRectF(0, y, x0 - 4, self.ZEILE - 3), Qt.AlignLeft | Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(name, Qt.ElideRight, int(x0 - 4)))
+            p.setFont(m)
+            for i, w in enumerate(werte):
+                r = QRectF(x0 + i * b + 1.5, y, b - 3, self.ZEILE - 3)
+                fw = last_farbe(w, self.schwelle)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor.fromRgbF(*fw) if fw else QColor(T.FELD))
+                p.drawRoundedRect(r, 3, 3)
+                p.setPen(QColor(T.BG if fw else T.GEDAEMPFT))
+                p.drawText(r, Qt.AlignCenter, f"{zahl(w * 100, 0, True)} %")
+
+
 class GelenkDiagramm(QWidget):
     """Kondylenbahn beider Seiten in der Seitenansicht (vorn = rechts im Bild)."""
 

@@ -14,6 +14,7 @@ PROGRAMME = [
     ("knirschen", "Knirschen seitlich", 6.4),
     ("vorschub", "Knirschen vor", 4.4),
     ("oeffnen", "Öffnen", 4.6),
+    ("ueberlastung", "Überlastung", 6.4),
 ]
 DAUER = {k: d for k, _n, d in PROGRAMME}
 
@@ -30,6 +31,7 @@ class Zustand:
     text: str = ""
     differenz: float = 0.0                        # 0..1: Überblenden auf „Veränderung“
     geist: float = 0.0                            # Ausgangslage einblenden
+    leuchten: float = 0.0                         # Überlastete Teile hervorheben (0..1, pulsierend)
 
 
 def weich(x):
@@ -96,6 +98,8 @@ class Bewegung:
             m = self.oeffner * p if auf else self.grundton() + 0.12 * np.sin(np.pi * p) * self.k.schliesser
             return self._z(lage, m, schiene=ist_mit, kontakt=variante if mm < 1 else "",
                            text="Öffnen" if auf else "Schließen")
+        if programm == "ueberlastung":
+            return self._ueberlastung(t, variante)
         # Knirschen
         if programm == "knirschen":
             u = t / d
@@ -111,6 +115,18 @@ class Bewegung:
         leicht = akt * min(1.0, 120.0 / max(getattr(self.v, variante).bisskraft, 1.0))
         return self._z(lage, self.grundton() + leicht + self.schub[r] * weich(p * 1.4), schiene=ist_mit,
                        kontakt=variante, text=text + (" · mit Schiene" if ist_mit else " · ohne Schiene"))
+
+    def _ueberlastung(self, t, variante):
+        """Locker schließen, leicht zubeißen und halten – dabei leuchten überlastete Teile auf."""
+        e = self.v.locker[variante]
+        q, auf = e.lage.vektor(), e.lage.vektor() + self.offen(7.0) - self.offen(0)
+        zu = weich(t / 1.3) * (1 - weich((t - 5.6) / 0.8))
+        halt = weich((t - 1.1) / 0.6) * (1 - weich((t - 5.3) / 0.5))
+        akt = self.grundton() * (1 - halt) + e.aktivierung * halt
+        return self._z(q * zu + auf * (1 - zu), akt, schiene=1.0 if variante == "mit" else 0.0,
+                       kontakt=variante if zu > 0.985 else "",
+                       leuchten=float(halt * (0.80 + 0.20 * np.cos(2 * np.pi * (t - 1.7) / 1.2))),
+                       text=f"Locker zubeißen · {self.v.locker_kraft:.0f} N")
 
     def _andruck(self, q, p):
         """Ohne Druck stehen die Zähne gerade so in Kontakt, unter Druck setzen sie sich."""

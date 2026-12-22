@@ -91,6 +91,19 @@ w.ansicht.blick("schraeg", True)
 w.ansicht.kam.abstand = 560
 w.resize(1290, 860)
 warte(300)
+w.beispiel(True)
+fertig()
+w.resize(1560, 1000)
+w.var_knopf["ohne"].click()
+bei(2.9)
+fenster("ueberlastung")
+w.beispiel(False)
+fertig()
+w.prog_knopf["einsetzen"].click()
+w.ansicht.blick("schraeg", True)
+w.ansicht.kam.abstand = 560
+w.resize(1290, 860)
+warte(300)
 fps, bilder = 8, []
 t0 = time.time()
 for i in range(int(17 * fps)):

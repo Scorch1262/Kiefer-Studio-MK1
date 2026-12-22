@@ -44,6 +44,17 @@ def pruefen(schreibe):
     soll("Kräftegleichgewicht", max(v.ohne.rest, v.mit.rest) < 0.5, f"{max(v.ohne.rest, v.mit.rest):.3f} N")
     soll("Knirschbewegungen", len(v.knirschen) == 6 and all(np.isfinite(L).all() for _, L in v.knirschen.values()))
 
+    f.setze_scan("ok", lade_stl(os.path.join(o, "Beispiel_Oberkiefer_zu_hoher_Zahn.stl"))[0])
+    f.scans_platzieren()
+    f.schiene_platzieren()
+    v = f.simulieren(250.0, mit_knirschen=False)
+    (mu, ge), (mu2, ge2) = v.ueberlastung("ohne"), v.ueberlastung("mit")
+    soll("Überlastung: Gelenk gegenüber dem hohen Zahn", ge[0] > 0.25 and ge[1] < 0.1,
+         f"rechts {ge[0] * 100:+.0f} %, links {ge[1] * 100:+.0f} %")
+    soll("Überlastung: Masseter auf der Seite des hohen Zahns", mu[1] > 0.2 and mu[0] < 0.1,
+         f"rechts {mu[0] * 100:+.0f} %, links {mu[1] * 100:+.0f} %")
+    soll("Schiene gleicht den hohen Zahn aus", max(ge2.max(), mu2[:12].max()) < 0.2)
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
@@ -72,12 +83,14 @@ def pruefen(schreibe):
     soll("Fenster rechnet das Beispiel", w.v is not None and w.v.mit is not None, w.status.text())
     z = w.werte_tabelle() if w.v is not None else []
     soll("Wertetabelle", len(z) > 60, f"{len(z)} Zeilen")
-    for p, d in (("einsetzen", 17), ("knirschen", 6.4), ("vorschub", 4.4), ("oeffnen", 4.6), ("pressen", 3.2)):
+    for p, d in (("einsetzen", 17), ("knirschen", 6.4), ("vorschub", 4.4), ("oeffnen", 4.6), ("pressen", 3.2),
+                 ("ueberlastung", 6.4)):
         w.prog_knopf[p].setChecked(True)
+        w._last_ansicht()
         for i in range(12):
             w.zeit = d * i / 12
             w._zeichnen(True)
-    soll("Alle Animationen", True)
+    soll("Alle Animationen", len(w.ansicht.bilder) == 2 and "Kiefergelenk" in str(w.lt.zeilen))
     w.close()
     schreibe(f"Dauer {time.time() - t:.1f} s · {len(fehler)} Fehler")
     return fehler
