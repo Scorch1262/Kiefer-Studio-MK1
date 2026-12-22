@@ -1,0 +1,385 @@
+"""Bedienelemente: Karten, Datei-Kacheln, Muskelbalken, Gelenk- und Kontaktdiagramm."""
+from __future__ import annotations
+
+import numpy as np
+from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolTip, QVBoxLayout,
+                               QWidget)
+
+from . import thema as T
+
+
+def zahl(x, n=1, vz=False):
+    """Deutsche Zahl mit Komma, echtem Minus und ohne „−0,0“."""
+    s = f"{x:+.{n}f}" if vz else f"{x:.{n}f}"
+    if float(s) == 0:
+        s = f"{0:.{n}f}"
+    return s.replace(".", ",").replace("-", "−")
+
+
+class Karte(QFrame):
+    """Karte mit Überschrift; optional einklappbar (Zustand wird gemerkt)."""
+
+    def __init__(self, titel, klappbar=False, offen=True, eltern=None):
+        super().__init__(eltern)
+        self.setObjectName("karte")
+        aussen = QVBoxLayout(self)
+        aussen.setContentsMargins(12, 9, 12, 11)
+        aussen.setSpacing(8)
+        self.kopf = QHBoxLayout()
+        self.kopf.setSpacing(6)
+        self.titel = titel
+        self._klappbar = klappbar
+        if klappbar:
+            self.knopf = QPushButton()
+            self.knopf.setObjectName("klapp")
+            self.knopf.setCursor(Qt.PointingHandCursor)
+            self.knopf.clicked.connect(lambda: self.setze_offen(not self.koerper.isVisibleTo(self)))
+            self.kopf.addWidget(self.knopf, 1)
+        else:
+            l = QLabel(titel.upper())
+            l.setObjectName("kicker")
+            self.kopf.addWidget(l, 1)
+        aussen.addLayout(self.kopf)
+        self.koerper = QWidget()
+        self.inhalt = QVBoxLayout(self.koerper)
+        self.inhalt.setContentsMargins(0, 0, 0, 0)
+        self.inhalt.setSpacing(7)
+        aussen.addWidget(self.koerper)
+        if klappbar:
+            offen = QSettings().value(f"karte/{titel}", offen, type=bool)
+            self.setze_offen(offen, False)
+
+    def setze_offen(self, an, merken=True):
+        self.koerper.setVisible(an)
+        self.knopf.setText(("▾  " if an else "▸  ") + self.titel.upper())
+        if merken:
+            QSettings().setValue(f"karte/{self.titel}", an)
+
+
+class DateiKachel(QFrame):
+    """Feld für eine STL-Datei: hineinziehen oder anklicken."""
+    gewaehlt = Signal(str)          # Pfad
+    klick = Signal()
+    entfernen = Signal()
+
+    def __init__(self, titel, akzent, eltern=None):
+        super().__init__(eltern)
+        self.titel, self.akzent = titel, akzent
+        self.datei, self.info, self.status = "", "", ""
+        self.setAcceptDrops(True)
+        self.setFixedHeight(56)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAccessibleName(titel)
+        self._zieh = self._ueber = False
+        self.x = QPushButton("×", self)
+        self.x.setObjectName("mini")
+        self.x.setToolTip("Entfernen")
+        self.x.setFixedSize(24, 22)
+        self.x.setStyleSheet("padding:0; font-size:11pt;")
+        self.x.clicked.connect(self.entfernen)
+        self.x.hide()
+
+    def setze(self, datei, info="", status=""):
+        self.datei, self.info, self.status = datei, info, status
+        self.x.setVisible(bool(datei))
+        self.setToolTip(datei)
+        self.update()
+
+    def resizeEvent(self, e):
+        self.x.move(self.width() - 32, 17)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        da = bool(self.datei)
+        rand = T.AMBER if self._zieh or self.hasFocus() else (T.GEDAEMPFT if self._ueber else T.LINIE2)
+        p.setPen(QPen(QColor(rand), 1.2, Qt.SolidLine if da else Qt.DashLine))
+        p.setBrush(T.farbe(T.AMBER, 24) if self._zieh else QColor(T.FELD))
+        p.drawRoundedRect(r, 6, 6)
+        fw = {"warnung": T.AMBER, "ok": T.TEAL}.get(self.status, self.akzent if da else T.LINIE2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(fw))
+        p.drawRoundedRect(QRectF(9, 14, 4, 28), 2, 2)
+        f = QFont(self.font())
+        f.setPointSizeF(9.5)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor(T.TEXT))
+        p.drawText(QRectF(22, 9, self.width() - 60, 18), Qt.AlignLeft | Qt.AlignVCenter, self.titel)
+        f.setBold(False)
+        f.setPointSizeF(8.5)
+        p.setFont(f)
+        p.setPen(QColor(T.GEDAEMPFT))
+        b = self.width() - 62
+        text = self.datei if da else "STL hierher ziehen oder klicken"
+        if da and self.info:
+            iw = p.fontMetrics().horizontalAdvance("  " + self.info)
+            text = p.fontMetrics().elidedText(text, Qt.ElideMiddle, max(b - iw, 60)) + "  " + self.info
+        else:
+            text = p.fontMetrics().elidedText(text, Qt.ElideMiddle, b)
+        p.drawText(QRectF(22, 28, b, 18), Qt.AlignLeft | Qt.AlignVCenter, text)
+
+    def enterEvent(self, e):
+        self._ueber = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self._ueber = False
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.klick.emit()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.klick.emit()
+        else:
+            super().keyPressEvent(e)
+
+    def _pfad(self, e):
+        for u in e.mimeData().urls():
+            if u.toLocalFile().lower().endswith(".stl"):
+                return u.toLocalFile()
+
+    def dragEnterEvent(self, e):
+        if self._pfad(e):
+            e.acceptProposedAction()
+            self._zieh = True
+            self.update()
+
+    def dragLeaveEvent(self, e):
+        self._zieh = False
+        self.update()
+
+    def dropEvent(self, e):
+        self._zieh = False
+        self.update()
+        self.gewaehlt.emit(self._pfad(e))
+
+
+class Kennzahl(QFrame):
+    """Zahl mit Beschriftung und Zusatzzeile."""
+
+    def __init__(self, titel, tipp="", eltern=None):
+        super().__init__(eltern)
+        self.setStyleSheet(f"Kennzahl {{ background:{T.FELD}; border:1px solid {T.LINIE}; border-radius:5px; }}")
+        l = QVBoxLayout(self)
+        l.setContentsMargins(9, 6, 9, 7)
+        l.setSpacing(0)
+        a = QLabel(titel)
+        a.setObjectName("klein")
+        self.wert = QLabel("–")
+        self.wert.setObjectName("gross")
+        self.zusatz = QLabel(" ")
+        self.zusatz.setObjectName("klein")
+        for w in (a, self.wert, self.zusatz):
+            l.addWidget(w)
+        self.setToolTip(tipp)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def setze(self, wert, zusatz="", farbe=None):
+        self.wert.setText(wert)
+        self.wert.setStyleSheet(f"color:{farbe or T.AMBER}")
+        self.zusatz.setText(zusatz or " ")
+
+
+class MuskelBalken(QWidget):
+    """Je Muskel zwei Balken (ohne/mit Schiene) und die Veränderung."""
+    ZEILE = 27
+
+    def __init__(self, eltern=None):
+        super().__init__(eltern)
+        self.zeilen = []          # (Name, ohne, mit|None, Text rechts, Tipp, Zunahme?)
+        self.maximum = 1.0
+        self.live = None
+        self.setMouseTracking(True)
+        self.setMinimumHeight(self.ZEILE * 8)
+
+    def setze(self, zeilen, maximum):
+        self.zeilen, self.maximum = zeilen, max(maximum, 1e-6)
+        self.setMinimumHeight(self.ZEILE * max(len(zeilen), 1))
+        self.update()
+
+    def setze_live(self, werte):
+        self.live = werte
+        self.update()
+
+    def sizeHint(self):
+        return QSize(280, self.ZEILE * max(len(self.zeilen), 1))
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        W = self.width()
+        f = QFont(self.font())
+        f.setPointSizeF(8.5)
+        m = QFont("Consolas")
+        m.setStyleHint(QFont.Monospace)
+        m.setPointSizeF(8.5)
+        rechts = 104
+        for i, (name, a, b, text, _tipp, fw) in enumerate(self.zeilen):
+            y = i * self.ZEILE
+            p.setFont(f)
+            p.setPen(QColor(T.TEXT))
+            p.drawText(QRectF(0, y, W - rechts, 14), Qt.AlignLeft | Qt.AlignVCenter, name)
+            p.setFont(m)
+            p.setPen(QColor(fw or T.GEDAEMPFT))
+            p.drawText(QRectF(W - rechts, y, rechts, 14), Qt.AlignRight | Qt.AlignVCenter, text)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T.FELD))
+            p.drawRoundedRect(QRectF(0, y + 15, W, 8), 2, 2)
+            p.setBrush(QColor("#5B6472"))
+            p.drawRoundedRect(QRectF(0, y + 15, W * min(a / self.maximum, 1), 3.5 if b is not None else 8), 1.5, 1.5)
+            if b is not None:
+                p.setBrush(QColor(T.AMBER))
+                p.drawRoundedRect(QRectF(0, y + 19.5, W * min(b / self.maximum, 1), 3.5), 1.5, 1.5)
+            if self.live is not None and i < len(self.live):
+                x = W * float(np.clip(self.live[i] / self.maximum, 0, 1))
+                p.setBrush(QColor(T.TEAL))
+                p.drawRect(QRectF(max(x - 1, 0), y + 14, 2, 10))
+
+    def mouseMoveEvent(self, e):
+        i = int(e.position().y() // self.ZEILE)
+        if 0 <= i < len(self.zeilen):
+            QToolTip.showText(e.globalPosition().toPoint(), self.zeilen[i][4], self)
+
+
+class GelenkDiagramm(QWidget):
+    """Kondylenbahn beider Seiten in der Seitenansicht (vorn = rechts im Bild)."""
+
+    def __init__(self, eltern=None):
+        super().__init__(eltern)
+        self.setFixedHeight(124)
+        self.gelenk = None
+        self.ohne = self.mit = self.live = None      # je (rechts, links) Versatz
+
+    def setze(self, gelenk, ohne, mit):
+        self.gelenk, self.ohne, self.mit = gelenk, ohne, mit
+        self.update()
+
+    def setze_live(self, wege):
+        self.live = wege
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        W, H = self.width(), self.height()
+        b = (W - 10) / 2
+        for s, name in enumerate(("Rechts", "Links")):
+            x0 = s * (b + 10)
+            r = QRectF(x0, 0, b, H)
+            p.setPen(QPen(QColor(T.LINIE), 1))
+            p.setBrush(QColor(T.FELD))
+            p.drawRoundedRect(r.adjusted(.5, .5, -.5, -.5), 5, 5)
+            f = QFont(self.font())
+            f.setPointSizeF(8)
+            p.setFont(f)
+            p.setPen(QColor(T.GEDAEMPFT))
+            p.drawText(QRectF(x0 + 8, 4, b, 14), Qt.AlignLeft, name)
+            if self.gelenk is None:
+                continue
+            p.save()
+            p.setClipRect(r.adjusted(2, 2, -2, -2))
+            k = 15.0                                 # Pixel je mm
+            ox, oy = x0 + b * 0.36, 46.0
+            pfad = QPainterPath()
+            for j, dy in enumerate(np.linspace(-3.4, 8, 60)):
+                h = self.gelenk.bahn(dy)[0] if dy >= 0 else -0.35 * dy * dy * 0.6
+                q = QPointF(ox + dy * k, oy - h * k)
+                pfad.moveTo(q) if j == 0 else pfad.lineTo(q)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(T.LINIE2), 5, Qt.SolidLine, Qt.RoundCap))
+            p.drawPath(pfad)
+            p.setPen(QPen(QColor(T.LINIE2), 1, Qt.DotLine))
+            p.drawLine(QPointF(ox, oy + 6), QPointF(ox, H - 20))
+
+            def punkt(d, fw, gross, voll=True):
+                q = QPointF(ox + d[1] * k, oy + 24 - d[2] * k)
+                p.setPen(QPen(QColor(fw), 1.6))
+                p.setBrush(T.farbe(fw, 70) if voll else Qt.NoBrush)
+                p.drawEllipse(q, gross, gross)
+                p.drawPoint(q)
+
+            if self.live is not None:
+                punkt(self.live[s], T.TEAL, 17)
+            if self.ohne is not None:
+                punkt(self.ohne[s], "#7B8594", 4.5, False)
+            if self.mit is not None:
+                punkt(self.mit[s], T.AMBER, 4.5)
+            p.restore()
+            # Maßstab 1 mm
+            p.setPen(QPen(QColor(T.GEDAEMPFT), 1.4))
+            p.drawLine(QPointF(x0 + b - 12 - 15, H - 10), QPointF(x0 + b - 12, H - 10))
+            p.setFont(f)
+            p.drawText(QRectF(x0 + b - 80, H - 17, 48, 14), Qt.AlignRight | Qt.AlignVCenter, "1 mm")
+            if self.mit is not None and self.ohne is not None:
+                d = np.asarray(self.mit[s]) - np.asarray(self.ohne[s])
+                p.setPen(QColor(T.AMBER))
+                p.drawText(QRectF(x0 + 8, H - 17, b, 14), Qt.AlignLeft | Qt.AlignVCenter,
+                           f"Δ {zahl(float(np.linalg.norm(d)), 2)} mm")
+
+
+class KontaktBild(QWidget):
+    """Kontaktkräfte entlang des Zahnbogens, ohne und mit Schiene nebeneinander."""
+
+    def __init__(self, eltern=None):
+        super().__init__(eltern)
+        self.setFixedHeight(150)
+        self.umriss = None
+        self.daten = [None, None]
+
+    def setze(self, umriss, ohne, mit):
+        """umriss: Höhenkarten-Punkte (Bissrahmen), ohne/mit: (Punkte xy, Kräfte) oder None."""
+        self.umriss, self.daten = umriss, [ohne, mit]
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        W, H = self.width(), self.height()
+        b = (W - 10) / 2
+        f = QFont(self.font())
+        f.setPointSizeF(8)
+        for s, name in enumerate(("Ohne Schiene", "Mit Schiene")):
+            x0 = s * (b + 10)
+            p.setPen(QPen(QColor(T.LINIE), 1))
+            p.setBrush(QColor(T.FELD))
+            p.drawRoundedRect(QRectF(x0 + .5, .5, b - 1, H - 1), 5, 5)
+            p.setFont(f)
+            p.setPen(QColor(T.GEDAEMPFT))
+            p.drawText(QRectF(x0 + 8, 4, b, 14), Qt.AlignLeft, name)
+            if self.umriss is None:
+                continue
+            U = self.umriss
+            lo, hi = U.min(0), U.max(0)
+            k = min((b - 26) / (hi[0] - lo[0]), (H - 46) / (hi[1] - lo[1]))
+            m = (lo + hi) / 2
+
+            def ort(q):
+                # Ansicht wie beim Blick auf die Person: rechte Seite links im Bild, Front unten
+                return QPointF(x0 + b / 2 - (q[0] - m[0]) * k, H / 2 + (q[1] - m[1]) * k)
+
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#2A3039"))
+            for q in U:
+                p.drawEllipse(ort(q), 2.1, 2.1)
+            d = self.daten[s]
+            if d is None or len(d[1]) == 0:
+                continue
+            xy, kr = d
+            gr = kr.max()
+            for q, w in zip(xy, kr):
+                t = float(np.sqrt(w / gr))
+                p.setBrush(T.farbe(T.ROT if t > 0.7 else (T.AMBER if t > 0.4 else T.TEAL), 170))
+                p.drawEllipse(ort(q), 1.4 + 3.8 * t, 1.4 + 3.8 * t)
+            re = kr[xy[:, 0] > m[0]].sum() / kr.sum() * 100
+            p.setPen(QColor(T.TEXT))
+            p.drawText(QRectF(x0 + 8, H - 18, b - 16, 14), Qt.AlignLeft | Qt.AlignVCenter, f"R {zahl(re, 0)} %")
+            p.drawText(QRectF(x0 + 8, H - 18, b - 16, 14), Qt.AlignRight | Qt.AlignVCenter, f"L {zahl(100 - re, 0)} %")
+            p.setPen(Qt.NoPen)

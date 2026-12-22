@@ -1,0 +1,147 @@
+"""Tests ohne Oberfläche: python -m unittest discover -s tests -v"""
+import os
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, WURZEL)
+from kieferstudio import netz, platzierung as pl                   # noqa: E402
+from kieferstudio.anatomie import Anatomie                          # noqa: E402
+from kieferstudio.fall import Fall                                   # noqa: E402
+from kieferstudio.mechanik import Lage, drehmatrix, drehvektor       # noqa: E402
+
+BSP = os.path.join(WURZEL, "beispiele")
+
+
+def lade(name):
+    return netz.lade_stl(os.path.join(BSP, name + ".stl"))[0]
+
+
+def zufall(rng):
+    return pl.mat(drehmatrix(rng.normal(size=3) * 2), rng.normal(size=3) * 60)
+
+
+class StlTest(unittest.TestCase):
+    def setUp(self):
+        self.n = lade("Beispiel_Unterkiefer")
+
+    def test_ascii_und_einheit(self):
+        V, F = self.n.V / 25.4, self.n.F[:3000]
+        with tempfile.TemporaryDirectory() as o:
+            p = os.path.join(o, "a.stl")
+            with open(p, "w") as f:
+                f.write("solid test\n")
+                for t in V[F]:
+                    f.write("facet normal 0 0 0\nouter loop\n" + "".join(f"vertex {a} {b} {c}\n" for a, b, c in t)
+                            + "endloop\nendfacet\n")
+                f.write("endsolid\n")
+            m, einheit = netz.lade_stl(p)
+        self.assertEqual(len(m.F), 3000)
+        g = np.ptp(self.n.V[F].reshape(-1, 3), axis=0).max()
+        if g > 41:
+            self.assertEqual(einheit, "Zoll")
+            self.assertAlmostEqual(np.ptp(m.V, axis=0).max(), g, places=2)
+
+    def test_binaer_hin_und_zurueck(self):
+        with tempfile.TemporaryDirectory() as o:
+            p = os.path.join(o, "b.stl")
+            netz.schreibe_stl(p, self.n.V, self.n.F)
+            m, e = netz.lade_stl(p)
+        self.assertEqual((len(m.F), e), (len(self.n.F), "mm"))
+
+    def test_keine_stl(self):
+        with tempfile.TemporaryDirectory() as o:
+            p = os.path.join(o, "c.stl")
+            with open(p, "wb") as f:
+                f.write(b"Das ist keine STL-Datei. " * 40)
+            with self.assertRaises(netz.NetzFehler):
+                netz.lade_stl(p)
+
+    def test_dateinamen(self):
+        for n, a in (("Oberkiefer.stl", "ok"), ("scan_lower.stl", "uk"), ("Pat_UK.stl", "uk"), ("maxilla-1.stl", "ok"),
+                     ("Knirschschiene_OK.stl", "schiene"), ("UpperJawScan.stl", "ok"), ("abc.stl", None)):
+            self.assertEqual(pl.art_aus_name(n), a, n)
+
+
+class MechanikTest(unittest.TestCase):
+    def test_drehung(self):
+        w = np.array([0.3, -0.7, 0.2])
+        np.testing.assert_allclose(drehvektor(drehmatrix(w)), w, atol=1e-10)
+
+    def test_gradient(self):
+        """Analytische Kräfte müssen zur Energie passen (Kontakt, Gelenk, Muskeln)."""
+        f = Fall(Anatomie.laden())
+        k = f.modell()
+        k.setze_kontakt(*f.karten()["ohne"])
+        fm = k.kraefte(np.where(k.schliesser, 0.4, 0.0), k.laengen(Lage()))
+        # drehvektoriell gestört, Kontakt ist aktiv
+        R0, t0 = drehmatrix([0.004, 0.001, -0.002]), np.array([0.05, -0.1, 0.2])
+        ziel = [(np.array([1.0, 0, 0]), 1.0, 60.0)]
+        E, g, _ = k._energie(R0, t0, fm, ziel, False, None, 1.0)
+        for i in range(6):
+            h = 1e-6
+            s = []
+            for vz in (1, -1):
+                q = np.zeros(6)
+                q[i] = vz * h
+                s.append(k._energie(drehmatrix(q[3:]) @ R0, t0 + q[:3], fm, ziel, False, None, 1.0)[0])
+            num = (s[0] - s[1]) / (2 * h)
+            self.assertAlmostEqual(num, g[i], delta=0.02 * (1 + abs(g).max()))
+
+
+class FallTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.an = Anatomie.laden()
+        cls.o, cls.u, cls.s = (lade("Beispiel_" + x) for x in
+                               ("Oberkiefer", "Unterkiefer", "Knirschschiene_Oberkiefer"))
+
+    def fall(self, saat):
+        rng = np.random.default_rng(saat)
+        f = Fall(self.an)
+        f.setze_scan("ok", self.o.bewegt(zufall(rng)))
+        f.setze_scan("uk", self.u.bewegt(zufall(rng)))
+        f.scans_platzieren()
+        f.setze_schiene(self.s.bewegt(zufall(rng)), "ok")
+        f.schiene_platzieren()
+        return f
+
+    def test_beliebige_lage(self):
+        """Verdrehte Dateien landen immer an derselben Stelle im Schädel."""
+        a, b = self.fall(1), self.fall(2)
+        for k in ("ok", "uk", "schiene"):
+            na = (a.scan[k] if k != "schiene" else a.schiene).bewegt(a.matrix(k))
+            nb = (b.scan[k] if k != "schiene" else b.schiene).bewegt(b.matrix(k))
+            self.assertLess(np.linalg.norm(na.V - nb.V, axis=1).mean(), 1.0, k)
+        self.assertGreater(a.guete["schiene"][0], 0.4)
+        self.assertLess(a.guete["schiene"][1], 0.45)
+
+    def test_simulation(self):
+        f = self.fall(3)
+        v = f.simulieren(200.0)
+        self.assertAlmostEqual(v.ohne.bisskraft, 200, delta=4)
+        self.assertAlmostEqual(v.mit.bisskraft, 200, delta=4)
+        self.assertGreater(v.hebung_front, 2.5)
+        self.assertGreater(v.hebung_front, np.mean(v.hebung_molar))       # Scharnier: vorn mehr als hinten
+        # Masseter ist mit Schiene länger als im Schlussbiss
+        self.assertTrue((v.mit.muskellaenge[:2] > v.ohne.muskellaenge[:2]).all())
+        weich = f.simulieren(200.0, material="weich", mit_knirschen=False)
+        self.assertLess(weich.hebung_front, v.hebung_front)
+        halb = f.simulieren(200.0, entspannung=0.5, mit_knirschen=False)
+        self.assertAlmostEqual(halb.mit.bisskraft, 100, delta=3)
+        gleich = f.simulieren(200.0, gleiche_kraft=False, mit_knirschen=False)
+        np.testing.assert_allclose(gleich.mit.aktivierung, gleich.ohne.aktivierung)
+
+    def test_nachstellen_nimmt_schiene_mit(self):
+        f = self.fall(4)
+        a = f.schiene.bewegt(f.matrix("schiene")).V.mean(0)
+        f.fein["ok"][:] = [0, 2.0, 0, 0, 0, 0]
+        b = f.schiene.bewegt(f.matrix("schiene")).V.mean(0)
+        self.assertAlmostEqual(np.linalg.norm(b - a), 2.0, places=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

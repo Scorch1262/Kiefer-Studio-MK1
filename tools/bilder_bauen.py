@@ -1,0 +1,109 @@
+"""Erzeugt die Bilder für das README aus den Beispieldaten (docs/). Nötig: Pillow und ein Bildschirm (oder xvfb)."""
+import os
+import sys
+import time
+
+from PIL import Image
+from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+from PySide6.QtGui import QSurfaceFormat
+from PySide6.QtWidgets import QApplication
+
+HIER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, HIER)
+from kieferstudio.ansicht3d import oberflaechenformat     # noqa: E402
+from kieferstudio.fenster import Hauptfenster             # noqa: E402
+from kieferstudio.thema import QSS                         # noqa: E402
+
+QSurfaceFormat.setDefaultFormat(oberflaechenformat())
+QCoreApplication.setOrganizationName("Kiefer-Studio-Bilder")
+app = QApplication([])
+app.setStyle("Fusion")
+app.setStyleSheet(QSS)
+AUS = os.path.join(HIER, "docs")
+
+
+def warte(ms):
+    s = QEventLoop()
+    QTimer.singleShot(ms, s.quit)
+    s.exec()
+
+
+def fertig():
+    warte(200)
+    while w._beschaeftigt:
+        warte(50)
+    warte(200)
+
+
+def bei(t):
+    w.laeuft = False
+    w.zeit = t
+    w._zeichnen(True)
+
+
+def fenster(name):
+    w.ansicht.update()
+    warte(300)
+    app.primaryScreen().grabWindow(w.winId()).save(os.path.join(AUS, name + ".png"))
+
+
+def bild(name=None):
+    w.ansicht.update()
+    warte(60)
+    p = os.path.join(AUS, name + ".png") if name else "/tmp/_bild.png"
+    w.ansicht.grabFramebuffer().save(p)
+    return Image.open(p).convert("RGB")
+
+
+os.makedirs(AUS, exist_ok=True)
+w = Hauptfenster()
+w.resize(1560, 1000)
+w.show()
+fertig()
+w.beispiel()
+fertig()
+w.b_play.setText("Pause")
+bei(13.2)
+fenster("uebersicht")
+w.prog_knopf["pressen"].click()
+w.var_knopf["geteilt"].click()
+w.ansicht.blick("zaehne", True)
+bei(1.3)
+bild("vergleich")
+w.ansicht.blick("kauflaeche", True)
+w.h_werte.setChecked(False)
+bei(1.3)
+bild("kaufflaeche")
+w.h_werte.setChecked(True)
+w.var_knopf["mit"].click()
+w.ansicht.blick("rechts", True)
+w.r_sicht["schaedel"].setValue(25)
+w.r_sicht["mandibula"].setValue(45)
+w.c_farbe.setCurrentIndex(2)
+bei(1.3)
+bild("muskeln")
+# kurze Animation „Schiene einsetzen“
+w.c_farbe.setCurrentIndex(0)
+w.r_sicht["schaedel"].setValue(100)
+w.r_sicht["mandibula"].setValue(100)
+w.prog_knopf["einsetzen"].click()
+w.ansicht.blick("schraeg", True)
+w.ansicht.kam.abstand = 560
+w.resize(1290, 860)
+warte(300)
+fps, bilder = 8, []
+t0 = time.time()
+for i in range(int(17 * fps)):
+    bei(i / fps)
+    im = bild()
+    bilder.append(im.resize((560, round(im.height * 560 / im.width)), Image.LANCZOS))
+probe = [bilder[int(x * fps)] for x in (1.5, 5.4, 10.5, 13.5)]
+bogen = Image.new("RGB", (560, probe[0].height * 4))
+for i, b in enumerate(probe):
+    bogen.paste(b, (0, i * b.height))
+pal = bogen.quantize(255, method=Image.Quantize.MAXCOVERAGE)
+gif = [b.quantize(palette=pal, dither=Image.Dither.NONE) for b in bilder]
+gif[0].save(os.path.join(AUS, "animation.gif"), save_all=True, append_images=gif[1:], duration=1000 // fps, loop=0)
+print("GIF", round(os.path.getsize(os.path.join(AUS, "animation.gif")) / 1e6, 1), "MB", round(time.time() - t0), "s")
+print("Mindestbreite", w.minimumSizeHint())
+w.close()

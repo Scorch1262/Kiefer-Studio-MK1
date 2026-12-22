@@ -1,0 +1,1203 @@
+"""Hauptfenster von Kiefer-Studio-MK1."""
+from __future__ import annotations
+
+import os
+import sys
+import traceback
+
+import numpy as np
+from PySide6.QtCore import QElapsedTimer, QProcess, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
+                               QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar,
+                               QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
+
+from . import APP_NAME, __version__
+from . import thema as T
+from .anatomie import MUSKELN, Anatomie, datenordner, muskel_index
+from .ansicht3d import BLICKE, Ansicht3D, Bild, Objekt, hohlschattierung
+from .bausteine import DateiKachel, GelenkDiagramm, Karte, Kennzahl, KontaktBild, MuskelBalken, zahl
+from .bewegung import DAUER, PROGRAMME, Bewegung
+from .fall import NAME, Fall, Meldung, PlatzierungsFehler
+from .mechanik import Lage
+from .netz import NetzFehler, lade_stl
+from .platzierung import art_aus_name
+
+HINWEIS = ("Mechanisches Rechenmodell zur Veranschaulichung – kein Medizinprodukt, ersetzt keine zahnärztliche "
+           "Untersuchung. Schädel, Gelenke und Muskeln sind ein Durchschnittsmodell, nur die Scans sind individuell.")
+MUNDBODEN = {"digast_v", "digast_h", "mylohyoid", "geniohyoid"}
+ZAHNFLEISCH = (0.76, 0.46, 0.44)
+SLOT = {"ok": "Oberkiefer", "uk": "Unterkiefer", "schiene": "Knirschschiene"}
+
+
+# --------------------------------------------------------------------------- Farbskalen
+def verlauf(x, stufen):
+    x = np.clip(np.asarray(x, float), 0, 1)
+    s = np.array([a for a, _ in stufen])
+    c = np.array([b for _, b in stufen])
+    return np.stack([np.interp(x, s, c[:, k]) for k in range(3)], -1)
+
+
+SPANNUNG = [(0.0, (0.40, 0.20, 0.20)), (0.30, (0.66, 0.20, 0.18)), (0.60, (0.92, 0.33, 0.18)),
+            (0.85, (1.0, 0.70, 0.28)), (1.0, (1.0, 0.92, 0.62))]
+UNTERSCHIED = [(0.0, (0.13, 0.86, 0.78)), (0.5, (0.45, 0.33, 0.33)), (1.0, (1.0, 0.42, 0.16))]
+SPANN_MAX, DEHN_MAX = 0.80, 0.15
+
+
+# --------------------------------------------------------------------------- Hintergrundarbeit
+class Arbeiter(QThread):
+    fertig = Signal(object)
+    fehler = Signal(str)
+    fortschritt = Signal(float, str)
+
+    def __init__(self, funktion, eltern=None):
+        super().__init__(eltern)
+        self.funktion = funktion
+
+    def run(self):
+        try:
+            self.fertig.emit(self.funktion(lambda x, t="": self.fortschritt.emit(float(x), t)))
+        except (NetzFehler, PlatzierungsFehler) as e:
+            self.fehler.emit(str(e))
+        except MemoryError:
+            self.fehler.emit("Der Arbeitsspeicher reicht für diese Datei nicht aus.")
+        except Exception as e:                                           # noqa: BLE001
+            traceback.print_exc()
+            self.fehler.emit(f"Unerwarteter Fehler: {type(e).__name__}: {e}")
+
+
+def objekte_bauen(fall: Fall):
+    """Zeichenobjekte aus dem aktuellen Fall (läuft im Hintergrund)."""
+    aus = []
+    an = fall.anat
+    da = {k: fall.scan[k] is not None for k in ("ok", "uk")}
+    farben = {"schaedel": (0.86, 0.80, 0.69), "mandibula": (0.80, 0.76, 0.69), "zahn_ok": (0.93, 0.91, 0.86),
+              "zahn_uk": (0.93, 0.91, 0.86), "gum_ok": ZAHNFLEISCH, "gum_uk": ZAHNFLEISCH,
+              "zungenbein": (0.80, 0.75, 0.66), "muskel": (0.60, 0.22, 0.20)}
+    for t in an.teile:
+        if t.gruppe in ("zahn_ok", "zahn_uk") and da[t.gruppe[-2:]]:
+            continue
+        gruppe = {"schaedel": "schaedel", "mandibula": "mandibula", "zahn_ok": "zaehne", "zahn_uk": "zaehne",
+                  "gum_ok": "zahnfleisch", "gum_uk": "zahnfleisch", "zungenbein": "mundboden",
+                  "muskel": "muskel"}[t.gruppe]
+        art = "uk" if t.gruppe in ("mandibula", "zahn_uk", "gum_uk") else "muskel" if t.gruppe == "muskel" else "fest"
+        muskel = None
+        if t.gruppe == "muskel":
+            name, seite = t.name[2:-2], t.name[-1]
+            if name in MUNDBODEN:
+                gruppe = "mundboden"
+            teile = [m[0] for m in MUSKELN if m[4] == name]
+            if teile:
+                i = [muskel_index(s, seite) for s in teile]
+                muskel = tuple(i if len(i) == 3 else [i[0]] * 3)
+        zahn = t.gruppe.startswith("zahn")
+        aus.append(Objekt(t.name, gruppe, art, t.V, t.F, t.N, t.ao, t.w, t.p, farben[t.gruppe],
+                          0.35 if zahn else 0.08 if t.gruppe != "muskel" else 0.12,
+                          {"zahn_ok": 1, "zahn_uk": 2}.get(t.gruppe, 0), muskel))
+    aus += scan_objekte(fall)
+    return aus
+
+
+def scan_objekte(fall, neu=True):
+    """Scans und Schiene als Zeichenobjekte. neu=False: nur verschoben, Färbung wiederverwenden."""
+    aus = []
+    merk = fall.__dict__.setdefault("_anzeige", {})
+    for k in ("ok", "uk"):
+        n = fall.scan[k]
+        if n is None:
+            continue
+        m = n.bewegt(fall.matrix(k))
+        if neu or merk.get(k, (None,))[0] is not n:
+            z = fall.zahnfleisch(k, m.V, m.F, m.N)
+            merk[k] = (n, hohlschattierung(m.V, m.F, m.N), np.stack([1 - z, z, 0 * z], 1),
+                       fall.ohne_sockel(k, m.V, m.F))
+        _, ao, p, f_ohne = merk[k]
+        aus.append(Objekt("scan_" + k, "zaehne", "fest" if k == "ok" else "uk", m.V,
+                          f_ohne if fall.sockel_weg else m.F, m.N, ao, p=p, farbe=(0.93, 0.90, 0.84),
+                          farbe2=ZAHNFLEISCH, glanz=0.32, kontakt=1 if k == "ok" else 2))
+    n = fall.schiene
+    if n is not None:
+        m = n.bewegt(fall.matrix("schiene"))
+        if merk.get("schiene", (None,))[0] is not n:
+            merk["schiene"] = (n, hohlschattierung(m.V, m.F, m.N) * 0.4 + 0.6)
+        aus.append(Objekt("schiene", "schiene", "schiene", m.V, m.F, m.N, merk["schiene"][1],
+                          farbe=(0.36, 0.80, 0.92), glanz=0.75,
+                          kontakt=1 if fall.schiene_kiefer == "ok" else 2, innen=0.8))
+    return aus
+
+
+# --------------------------------------------------------------------------- Fenster
+class Hauptfenster(QMainWindow):
+    def __init__(self, mit_3d=True):
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} · v{__version__}")
+        ico = os.path.join(datenordner(), "assets", "icon.png")
+        if os.path.exists(ico):
+            self.setWindowIcon(QIcon(ico))
+        self.fall = Fall(Anatomie.laden())
+        self.v = None
+        self.bew = None
+        self.karten = None
+        self.arbeiter = None
+        self._wartet = None
+        self._beschaeftigt = False
+        self.zeit = 0.0
+        self.laeuft = True
+        self._uhr = QElapsedTimer()
+        self._uhr.start()
+        self._bild_nr = 0
+        self._bauen(mit_3d)
+        self.takt = QTimer(self)
+        self.takt.setInterval(25)
+        self.takt.timeout.connect(self._takt)
+        self.sim_verz = QTimer(self)
+        self.sim_verz.setSingleShot(True)
+        self.sim_verz.setInterval(350)
+        self.sim_verz.timeout.connect(lambda: self._simulieren(False))
+        self.fein_verz = QTimer(self)
+        self.fein_verz.setSingleShot(True)
+        self.fein_verz.setInterval(350)
+        self.fein_verz.timeout.connect(lambda: self._simulieren(True))
+        self._kacheln()
+        self._schalter()
+        g = QSettings().value("fenster/geometrie")
+        if g:
+            self.restoreGeometry(g)
+        else:
+            fl = QApplication.primaryScreen().availableGeometry().size()
+            self.resize(QSize(1560, 960).boundedTo(fl * 0.96))
+        QTimer.singleShot(50, self._start)
+
+    def _start(self):
+        self._objekte_setzen(objekte_bauen(self.fall))
+        self.takt.start()
+        self._simulieren(True)
+        if self.ansicht.isVisible():
+            # Kommt gar kein OpenGL-Kontext zustande, meldet sich die Ansicht nicht von selbst
+            QTimer.singleShot(4000, lambda: self.ansicht.bereit or self._grafik_fehler(
+                "Die 3D-Darstellung konnte nicht gestartet werden. Bitte den Grafiktreiber aktualisieren."))
+
+    # ------------------------------------------------------------------ Aufbau
+    def _bauen(self, mit_3d):
+        w = QWidget()
+        w.setObjectName("wurzel")
+        self.setCentralWidget(w)
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        v.addWidget(self._kopf())
+        mitte = QHBoxLayout()
+        mitte.setContentsMargins(10, 10, 10, 10)
+        mitte.setSpacing(10)
+        v.addLayout(mitte, 1)
+        mitte.addWidget(self._links())
+        mitte.addLayout(self._zentrum(mit_3d), 1)
+        mitte.addWidget(self._rechts())
+        v.addWidget(self._fuss())
+        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._abspielen)
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=self.bild_speichern)
+
+    def _kopf(self):
+        k = QFrame()
+        k.setObjectName("kopf")
+        h = QHBoxLayout(k)
+        h.setContentsMargins(16, 9, 12, 9)
+        a = QLabel("KIEFER-STUDIO")
+        a.setObjectName("marke")
+        h.addWidget(a)
+        b = QLabel(f"MK1 · v{__version__}")
+        b.setObjectName("version")
+        h.addWidget(b, 0, Qt.AlignBottom)
+        h.addSpacing(14)
+        c = QLabel("SCANS · KNIRSCHSCHIENE · MUSKELN · KIEFERGELENK")
+        c.setObjectName("kicker")
+        c.setMinimumWidth(10)
+        h.addWidget(c)
+        h.addStretch(1)
+        self.b_bild = QPushButton("Bild speichern")
+        self.b_bild.setToolTip("Aktuelle 3D-Ansicht als PNG speichern (Strg+S)")
+        self.b_bild.clicked.connect(self.bild_speichern)
+        self.b_csv = QPushButton("Werte speichern")
+        self.b_csv.setToolTip("Alle berechneten Werte als CSV-Tabelle für Excel speichern")
+        self.b_csv.clicked.connect(self.werte_speichern)
+        self.b_info = QPushButton("Info")
+        self.b_info.clicked.connect(self._info)
+        for x in (self.b_bild, self.b_csv, self.b_info):
+            h.addWidget(x)
+        return k
+
+    def _fuss(self):
+        k = QFrame()
+        k.setObjectName("fuss")
+        h = QHBoxLayout(k)
+        h.setContentsMargins(16, 6, 16, 6)
+        h.setSpacing(12)
+        self.status = QLabel("Bereit")
+        h.addWidget(self.status)
+        self.balken = QProgressBar()
+        self.balken.setTextVisible(False)
+        self.balken.setFixedWidth(170)
+        self.balken.setRange(0, 1000)
+        self.balken.hide()
+        h.addWidget(self.balken)
+        h.addStretch(1)
+        d = QLabel(HINWEIS)
+        d.setObjectName("klein")
+        d.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        d.setWordWrap(True)
+        d.setMinimumWidth(320)
+        d.setMaximumWidth(1000)
+        d.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        h.addWidget(d, 4)
+        return k
+
+    def _spalte(self, breite, karten):
+        s = QScrollArea()
+        s.setWidgetResizable(True)
+        s.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        s.setFixedWidth(breite)
+        w = QWidget()
+        l = QVBoxLayout(w)
+        l.setContentsMargins(0, 0, 4, 0)
+        l.setSpacing(10)
+        for k in karten:
+            l.addWidget(k)
+        l.addStretch(1)
+        s.setWidget(w)
+        return s
+
+    @staticmethod
+    def _regler(titel, von, bis, wert, fmt, tipp=""):
+        """Beschrifteter Schieberegler. Gibt (Layout, Slider) zurück."""
+        v = QVBoxLayout()
+        v.setSpacing(3)
+        h = QHBoxLayout()
+        a = QLabel(titel)
+        z = QLabel(fmt(wert))
+        z.setObjectName("wert")
+        h.addWidget(a)
+        h.addStretch(1)
+        h.addWidget(z)
+        s = QSlider(Qt.Horizontal)
+        s.setRange(von, bis)
+        s.setValue(wert)
+        s.setAccessibleName(titel)
+        s.valueChanged.connect(lambda x: z.setText(fmt(x)))
+        a.setToolTip(tipp)
+        s.setToolTip(tipp)
+        v.addLayout(h)
+        v.addWidget(s)
+        return v, s
+
+    def _links(self):
+        # ---- Dateien
+        k = Karte("Dateien")
+        self.kachel = {}
+        for s, akz in (("ok", T.TEAL), ("uk", T.TEAL), ("schiene", T.AMBER)):
+            d = DateiKachel(SLOT[s], akz)
+            d.klick.connect(lambda s=s: self._datei_waehlen(s))
+            d.gewaehlt.connect(lambda p, s=s: self.lade({s: p}))
+            d.entfernen.connect(lambda s=s: self._entfernen(s))
+            self.kachel[s] = d
+            k.inhalt.addWidget(d)
+        h = QHBoxLayout()
+        h.setSpacing(6)
+        l = QLabel("Schiene sitzt auf")
+        l.setObjectName("gedaempft")
+        h.addWidget(l)
+        h.addStretch(1)
+        self.sitz = QButtonGroup(self)
+        self.sitz.setExclusive(True)
+        for i, (n, s) in enumerate((("Oben", "ok"), ("Unten", "uk"))):
+            b = QPushButton(n)
+            b.setObjectName("mini")
+            b.setCheckable(True)
+            b.setProperty("k", s)
+            b.setToolTip(f"Schiene auf den {NAME[s]} setzen")
+            b.setChecked(i == 0)
+            self.sitz.addButton(b)
+            h.addWidget(b)
+        self.sitz.buttonClicked.connect(self._sitz_gewechselt)
+        k.inhalt.addLayout(h)
+        h = QHBoxLayout()
+        h.setSpacing(6)
+        self.b_bsp = QPushButton("Beispiel laden")
+        self.b_bsp.setToolTip("Künstliche Beispiel-Scans mit Knirschschiene laden (keine Patientendaten)")
+        self.b_bsp.clicked.connect(self.beispiel)
+        self.b_tausch = QPushButton("Ober/Unter tauschen")
+        self.b_tausch.clicked.connect(self._tauschen)
+        h.addWidget(self.b_bsp, 1)
+        h.addWidget(self.b_tausch, 1)
+        k.inhalt.addLayout(h)
+        dateien = k
+        # ---- Platzierung
+        k = Karte("Platzierung")
+        self.l_platz = QLabel("Noch keine Scans geladen. Angezeigt wird der Modellschädel mit eigenen Zähnen.")
+        self.l_platz.setObjectName("gedaempft")
+        self.l_platz.setWordWrap(True)
+        self.l_platz.setTextFormat(Qt.RichText)
+        k.inhalt.addWidget(self.l_platz)
+        self.b_neu = QPushButton("Neu automatisch platzieren")
+        self.b_neu.clicked.connect(self._neu_platzieren)
+        k.inhalt.addWidget(self.b_neu)
+        platz = k
+        # ---- Feinjustierung
+        k = Karte("Von Hand nachstellen", True, False)
+        self.fein_teil = QComboBox()
+        for s in SLOT:
+            self.fein_teil.addItem(SLOT[s], s)
+        self.fein_teil.currentIndexChanged.connect(self._fein_zeigen)
+        k.inhalt.addWidget(self.fein_teil)
+        g = QGridLayout()
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(5)
+        self.fein = []
+        for i, (n, einheit) in enumerate((("Nach rechts", " mm"), ("Nach vorn", " mm"), ("Nach oben", " mm"),
+                                          ("Vorn hoch", " °"), ("Rechts hoch", " °"), ("Drehen", " °"))):
+            f = QDoubleSpinBox()
+            f.setRange(-60 if i < 3 else -180, 60 if i < 3 else 180)
+            f.setSingleStep(0.1 if i < 3 else 0.5)
+            f.setDecimals(1)
+            f.setSuffix(einheit)
+            f.setButtonSymbols(QDoubleSpinBox.PlusMinus)
+            f.valueChanged.connect(self._fein_geaendert)
+            l = QLabel(n)
+            l.setObjectName("klein")
+            sp, z = i // 3, i % 3
+            g.addWidget(l, z * 2, sp)
+            g.addWidget(f, z * 2 + 1, sp)
+            self.fein.append(f)
+        k.inhalt.addLayout(g)
+        b = QPushButton("Zurücksetzen")
+        b.setObjectName("mini")
+        b.clicked.connect(self._fein_null)
+        k.inhalt.addWidget(b, 0, Qt.AlignLeft)
+        self.b_fein0 = b
+        fein = k
+        # ---- Simulation
+        k = Karte("Simulation")
+        l, self.r_kraft = self._regler("Beißkraft", 50, 500, 250, lambda x: f"{x} N",
+                                       "Gesamtkraft auf allen Zähnen beim Zubeißen. Normales Kauen liegt meist unter 200 N, "
+                                       "kräftiges Pressen darüber.")
+        k.inhalt.addLayout(l)
+        self.c_vergl = QComboBox()
+        self.c_vergl.addItems(["Vergleich bei gleicher Beißkraft", "Vergleich bei gleicher Muskelaktivität"])
+        self.c_vergl.setToolTip("Gleiche Beißkraft: Wie stark müssen die Muskeln mit Schiene arbeiten?\n"
+                                "Gleiche Muskelaktivität: Welche Beißkraft entsteht mit Schiene?")
+        k.inhalt.addWidget(self.c_vergl)
+        self.c_mat = QComboBox()
+        for n, s in (("Schiene hart (PMMA)", "hart"), ("Schiene mittel (hart-weich)", "mittel"),
+                     ("Schiene weich (EVA)", "weich")):
+            self.c_mat.addItem(n, s)
+        k.inhalt.addWidget(self.c_mat)
+        l, self.r_ent = self._regler("Angenommene Entspannung", 0, 60, 0, lambda x: f"{x} %",
+                                     "Um wie viel weniger mit Schiene gepresst wird. Das lässt sich aus der Form nicht "
+                                     "berechnen – 0 % zeigt nur die reine Mechanik.")
+        k.inhalt.addLayout(l)
+        self.r_kraft.valueChanged.connect(lambda: self.sim_verz.start())
+        self.r_ent.valueChanged.connect(lambda: self.sim_verz.start())
+        self.c_vergl.currentIndexChanged.connect(lambda: self.sim_verz.start())
+        self.c_mat.currentIndexChanged.connect(lambda: self.sim_verz.start())
+        return self._spalte(306, [dateien, platz, fein, k])
+
+    def _zentrum(self, mit_3d):
+        v = QVBoxLayout()
+        v.setSpacing(8)
+        # ---- obere Leiste
+        h = QHBoxLayout()
+        h.setSpacing(5)
+        for s, (n, _) in BLICKE.items():
+            b = QPushButton(n)
+            b.setObjectName("chip")
+            b.setFocusPolicy(Qt.TabFocus)
+            b.clicked.connect(lambda _=False, s=s: self.ansicht.blick(s))
+            h.addWidget(b)
+        h.addStretch(0)
+        self.c_farbe = QComboBox()
+        for n, s in (("Farbe: Anspannung", "spannung"), ("Farbe: Dehnung", "dehnung"),
+                     ("Farbe: Veränderung", "delta")):
+            self.c_farbe.addItem(n, s)
+        self.c_farbe.setAccessibleName("Muskelfarbe")
+        self.c_farbe.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.c_farbe.setMinimumContentsLength(10)
+        self.c_farbe.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.c_farbe.setMaximumWidth(210)
+        self.c_farbe.setToolTip("Was die Muskelfarbe zeigt:\nAnspannung – momentane Kraft\nDehnung – Länge gegenüber dem "
+                                "Schlussbiss\nVeränderung – Unterschied mit Schiene zu ohne Schiene")
+        self.c_farbe.currentIndexChanged.connect(self._farbe_gewechselt)
+        h.addWidget(self.c_farbe, 1)
+        v.addLayout(h)
+        # ---- 3D
+        self.ansicht = Ansicht3D()
+        self.ansicht.Rb = self.fall.basis.Rb
+        self.ansicht.dateien.connect(self._dateien_abgelegt)
+        self.ansicht.fehler.connect(self._grafik_fehler, Qt.QueuedConnection)
+        self.ansicht.hinweis = ""
+        v.addWidget(self.ansicht, 1)
+        if not mit_3d:
+            self.ansicht.hide()
+        # ---- Animation
+        k = QFrame()
+        k.setObjectName("karte")
+        a = QVBoxLayout(k)
+        a.setContentsMargins(12, 9, 12, 9)
+        a.setSpacing(8)
+        h = QHBoxLayout()
+        h.setSpacing(5)
+        self.prog = QButtonGroup(self)
+        self.prog.setExclusive(True)
+        self.prog_knopf = {}
+        for s, n, _d in PROGRAMME:
+            b = QPushButton(n.replace("&", "&&"))
+            b.setObjectName("chip")
+            b.setCheckable(True)
+            b.setProperty("k", s)
+            b.setFocusPolicy(Qt.TabFocus)
+            self.prog.addButton(b)
+            self.prog_knopf[s] = b
+            h.addWidget(b)
+        self.prog_knopf["pressen"].setChecked(True)
+        self.prog.buttonClicked.connect(self._programm_gewechselt)
+        h.addStretch(1)
+        a.addLayout(h)
+        h = QHBoxLayout()
+        h.setSpacing(10)
+        self.b_play = QPushButton("Pause")
+        self.b_play.setFixedWidth(84)
+        self.b_play.setFocusPolicy(Qt.TabFocus)
+        self.b_play.setToolTip("Abspielen / Pause (Leertaste)")
+        self.b_play.clicked.connect(self._abspielen)
+        h.addWidget(self.b_play)
+        self.r_zeit = QSlider(Qt.Horizontal)
+        self.r_zeit.setRange(0, 1000)
+        self.r_zeit.setAccessibleName("Zeitleiste")
+        self.r_zeit.sliderPressed.connect(self._zeit_ziehen)
+        self.r_zeit.sliderMoved.connect(self._zeit_gezogen)
+        h.addWidget(self.r_zeit, 1)
+        l = QLabel("Tempo")
+        l.setObjectName("gedaempft")
+        h.addWidget(l)
+        self.r_tempo = QSlider(Qt.Horizontal)
+        self.r_tempo.setRange(2, 20)
+        self.r_tempo.setValue(10)
+        self.r_tempo.setFixedWidth(70)
+        self.r_tempo.setAccessibleName("Tempo")
+        h.addWidget(self.r_tempo)
+        h.addSpacing(6)
+        self.var = QButtonGroup(self)
+        self.var.setExclusive(True)
+        self.var_knopf = {}
+        for s, n in (("ohne", "Ohne"), ("mit", "Mit Schiene"), ("geteilt", "Vergleich")):
+            b = QPushButton(n)
+            b.setObjectName("chip")
+            b.setCheckable(True)
+            b.setProperty("k", s)
+            b.setFocusPolicy(Qt.TabFocus)
+            self.var.addButton(b)
+            self.var_knopf[s] = b
+            h.addWidget(b)
+        self.var_knopf["ohne"].setChecked(True)
+        self.var.buttonClicked.connect(lambda: self._zeichnen(True))
+        a.addLayout(h)
+        v.addWidget(k)
+        return v
+
+    def _rechts(self):
+        k = Karte("Ergebnis")
+        g = QGridLayout()
+        g.setSpacing(7)
+        self.kz = {
+            "front": Kennzahl("Bisshebung vorn", "So weit steht der Unterkiefer an den Schneidezähnen tiefer als ohne Schiene"),
+            "molar": Kennzahl("Bisshebung hinten", "Absenkung an den ersten großen Backenzähnen"),
+            "muskel": Kennzahl("Kaumuskelkraft", "Summe der Kräfte aller Schließmuskeln"),
+            "gelenk": Kennzahl("Gelenkdruck", "Druck auf beide Kiefergelenke zusammen"),
+        }
+        for i, w in enumerate(self.kz.values()):
+            g.addWidget(w, i // 2, i % 2)
+        k.inhalt.addLayout(g)
+        self.l_text = QLabel("")
+        self.l_text.setWordWrap(True)
+        self.l_text.setObjectName("gedaempft")
+        k.inhalt.addWidget(self.l_text)
+        erg = k
+        k = Karte("Muskeln")
+        self.l_muskel = QLabel("")
+        self.l_muskel.setObjectName("klein")
+        self.l_muskel.setTextFormat(Qt.RichText)
+        self.l_muskel.setWordWrap(True)
+        k.inhalt.addWidget(self.l_muskel)
+        self.mb = MuskelBalken()
+        k.inhalt.addWidget(self.mb)
+        mus = k
+        k = Karte("Kiefergelenk · Lage der Gelenkköpfe", True, True)
+        self.gd = GelenkDiagramm()
+        k.inhalt.addWidget(self.gd)
+        gel = k
+        k = Karte("Kontaktkräfte auf den Zähnen", True, True)
+        self.kb = KontaktBild()
+        k.inhalt.addWidget(self.kb)
+        kon = k
+        k = Karte("Anzeige", True, True)
+        self.r_sicht = {}
+        for s, n, w in (("schaedel", "Schädel", 100), ("mandibula", "Unterkieferknochen", 100),
+                        ("muskel", "Kaumuskeln", 100), ("schiene", "Schiene", 72)):
+            l, r = self._regler(n, 0, 100, w, lambda x: "aus" if x == 0 else f"{x} %", "Deckkraft")
+            r.valueChanged.connect(lambda x, s=s: self._sicht(s, x / 100))
+            self.r_sicht[s] = r
+            k.inhalt.addLayout(l)
+        self.h_kontakt = QCheckBox("Kontaktfolie auf den Zähnen (rot = Druck)")
+        self.h_kontakt.setChecked(True)
+        self.h_kontakt.toggled.connect(self._kontakt_an)
+        self.h_boden = QCheckBox("Mundboden- und Öffnermuskeln")
+        self.h_boden.toggled.connect(lambda an: self._sicht("mundboden", 1.0 if an else 0.0))
+        self.h_werte = QCheckBox("Messwerte im Bild")
+        self.h_werte.setChecked(True)
+        self.h_werte.toggled.connect(lambda: self._zeichnen(True))
+        self.h_geist = QCheckBox("Lage ohne Schiene als Umriss einblenden")
+        self.h_geist.toggled.connect(lambda: self._zeichnen(True))
+        self.h_sockel = QCheckBox("Modellsockel der Scans ausblenden")
+        self.h_sockel.setChecked(True)
+        self.h_sockel.toggled.connect(self._sockel)
+        for w in (self.h_kontakt, self.h_boden, self.h_werte, self.h_geist, self.h_sockel):
+            k.inhalt.addWidget(w)
+        return self._spalte(330, [erg, mus, gel, kon, k])
+
+    # ------------------------------------------------------------------ Dateien
+    def _ordner(self):
+        return QSettings().value("ordner", os.path.expanduser("~"))
+
+    def _datei_waehlen(self, slot):
+        if self._beschaeftigt:
+            return
+        p, _ = QFileDialog.getOpenFileName(self, f"{SLOT[slot]} öffnen", self._ordner(), "STL-Dateien (*.stl *.STL)")
+        if p:
+            self.lade({slot: p})
+
+    def _dateien_abgelegt(self, pfade):
+        ziel, frei = {}, []
+        for p in pfade:
+            a = art_aus_name(os.path.basename(p))
+            if a and a not in ziel:
+                ziel[a] = p
+            else:
+                frei.append(p)
+        belegt = {k for k in ("ok", "uk") if self.fall.scan[k] is not None} | set(ziel)
+        if self.fall.schiene is not None:
+            belegt.add("schiene")
+        for p in frei:
+            s = next((s for s in ("ok", "uk", "schiene") if s not in belegt), None)
+            if s is None:
+                self._melde(f"{os.path.basename(p)}: Bitte direkt auf das gewünschte Feld links ziehen.", T.AMBER)
+                continue
+            belegt.add(s)
+            ziel[s] = p
+        if ziel:
+            self.lade(ziel)
+
+    def beispiel(self):
+        o = os.path.join(datenordner(), "beispiele")
+        self._sitz_setzen("ok")
+        self.lade({"ok": os.path.join(o, "Beispiel_Oberkiefer.stl"), "uk": os.path.join(o, "Beispiel_Unterkiefer.stl"),
+                   "schiene": os.path.join(o, "Beispiel_Knirschschiene_Oberkiefer.stl")}, merken=False)
+
+    def lade(self, dateien, merken=True):
+        """dateien: {'ok'|'uk'|'schiene': Pfad}"""
+        if self._beschaeftigt:
+            self._melde("Bitte warten, bis die laufende Berechnung fertig ist.", T.AMBER)
+            return
+        if merken:
+            QSettings().setValue("ordner", os.path.dirname(next(iter(dateien.values()))))
+        fall = self.fall
+        if "schiene" in dateien:
+            a = art_aus_name(os.path.basename(dateien["schiene"]))
+            n = os.path.basename(dateien["schiene"]).lower()
+            if a == "schiene" and any(x in n for x in ("ober", "upper", "maxill")):
+                self._sitz_setzen("ok")
+            elif a == "schiene" and any(x in n for x in ("unter", "lower", "mandib")):
+                self._sitz_setzen("uk")
+        kiefer = self._sitz()
+
+        def arbeit(melden):
+            netze = {}
+            for i, (s, p) in enumerate(dateien.items()):
+                melden(0.02 + 0.1 * i / len(dateien), f"Lese {os.path.basename(p)} …")
+                try:
+                    netze[s] = lade_stl(p)
+                except OSError as e:
+                    raise NetzFehler(f"{os.path.basename(p)} konnte nicht gelesen werden ({e.strerror}).") from e
+                except NetzFehler as e:
+                    raise NetzFehler(f"{os.path.basename(p)}: {e}") from e
+            alt = dict(fall.scan), fall.schiene, fall.schiene_kiefer
+            try:
+                hin = []
+                for s, (n, einheit) in netze.items():
+                    if einheit != "mm":
+                        hin.append(Meldung("hinweis", f"{SLOT[s]}: Datei ist in {einheit} gespeichert und wurde in mm "
+                                                      "umgerechnet."))
+                    if s == "schiene":
+                        fall.setze_schiene(n)
+                    else:
+                        fall.setze_scan(s, n)
+                fall.schiene_kiefer = kiefer
+                return self._alles(melden, fall, bool({"ok", "uk"} & set(netze)), True, hin)
+            except PlatzierungsFehler:
+                fall.scan, fall.schiene, fall.schiene_kiefer = alt
+                fall._punkte.clear()
+                fall.scans_platzieren()
+                raise
+        self._starte(arbeit, self._uebernehmen)
+
+    def _alles(self, melden, fall, scans, schiene, hinweise=()):
+        """Platzieren, rechnen, Zeichenobjekte bauen – läuft im Hintergrund."""
+        if scans:
+            fall.scans_platzieren(lambda x: melden(0.12 + 0.5 * x, "Platziere die Scans im Schädel …"))
+        fall.meldungen += list(hinweise)
+        if fall.schiene is not None and (schiene or scans):
+            fall.schiene_platzieren(lambda x: melden(0.62 + 0.18 * x, "Setze die Schiene auf …"))
+        melden(0.82, "Berechne Biss, Gelenke und Muskeln …")
+        karten = fall.karten()
+        v = fall.simulieren(karten=karten, **self._sim_werte)
+        melden(0.95, "Baue das 3D-Modell …")
+        return dict(objekte=objekte_bauen(fall), karten=karten, v=v)
+
+    def _entfernen(self, slot):
+        if self._beschaeftigt:
+            return
+        fall = self.fall
+        if slot == "schiene":
+            fall.schiene = None
+            fall.guete["schiene"] = None
+            fall.meldungen = [m for m in fall.meldungen if not m.text.startswith("Schiene")]
+        else:
+            fall.setze_scan(slot, None)
+        self._starte(lambda m: self._alles(m, fall, slot != "schiene", slot != "schiene"), self._uebernehmen)
+
+    def _tauschen(self):
+        fall = self.fall
+
+        def arbeit(m):
+            fall.tauschen()
+            return self._alles(m, fall, True, True)
+        self._starte(arbeit, self._uebernehmen)
+
+    def _neu_platzieren(self):
+        fall = self.fall
+        for k in fall.fein:
+            fall.fein[k][:] = 0
+        self._starte(lambda m: self._alles(m, fall, True, True), self._uebernehmen)
+
+    # ------------------------------------------------------------------ Sitz/Feinjustierung
+    def _sitz(self):
+        return self.sitz.checkedButton().property("k")
+
+    def _sitz_setzen(self, k):
+        for b in self.sitz.buttons():
+            b.setChecked(b.property("k") == k)
+
+    def _sitz_gewechselt(self):
+        fall, k = self.fall, self._sitz()
+        if fall.schiene is None:
+            fall.schiene_kiefer = k
+            return
+        if self._beschaeftigt or fall.schiene_kiefer == k:
+            return
+        fall.setze_schiene(fall.schiene, k)
+        self._starte(lambda m: self._alles(m, fall, False, True), self._uebernehmen)
+
+    def _fein_zeigen(self):
+        s = self.fein_teil.currentData()
+        for f, x in zip(self.fein, self.fall.fein[s] * [1, 1, 1, 1, -1, 1]):
+            f.blockSignals(True)
+            f.setValue(float(x))
+            f.blockSignals(False)
+        da = self.fall.schiene is not None if s == "schiene" else self.fall.scan[s] is not None
+        for f in self.fein + [self.b_fein0]:
+            f.setEnabled(da and not self._beschaeftigt)
+
+    def _fein_geaendert(self):
+        s = self.fein_teil.currentData()
+        self.fall.fein[s][:] = np.array([f.value() for f in self.fein]) * [1, 1, 1, 1, -1, 1]
+        self.ansicht.ersetze({"scan_ok", "scan_uk", "schiene"}, scan_objekte(self.fall, False))
+        self.fein_verz.start()
+
+    def _fein_null(self):
+        self.fall.fein[self.fein_teil.currentData()][:] = 0
+        self._fein_zeigen()
+        self._fein_geaendert()
+
+    # ------------------------------------------------------------------ Berechnung
+    @property
+    def _sim_werte(self):
+        return self.__dict__.get("_sw") or self._lies_sim()
+
+    def _lies_sim(self):
+        self._sw = dict(beisskraft=float(self.r_kraft.value()), gleiche_kraft=self.c_vergl.currentIndex() == 0,
+                        material=self.c_mat.currentData(), entspannung=self.r_ent.value() / 100)
+        return self._sw
+
+    def _simulieren(self, karten_neu):
+        if self._beschaeftigt:
+            self._wartet = karten_neu or bool(self._wartet)
+            return
+        fall, alt = self.fall, None if karten_neu else self.karten
+
+        def arbeit(melden):
+            melden(0.1, "Berechne Biss, Gelenke und Muskeln …")
+            k = alt or fall.karten()
+            return dict(karten=k, v=fall.simulieren(karten=k, melden=lambda x: melden(x, ""), **self._sim_werte))
+        self._starte(arbeit, self._uebernehmen)
+
+    def _starte(self, funktion, danach):
+        if self._beschaeftigt:
+            return
+        self._lies_sim()
+        self._beschaeftigt = True
+        self._schalter()
+        self.balken.setValue(0)
+        self.balken.show()
+        a = Arbeiter(funktion, self)
+        self.arbeiter = a
+        a.fortschritt.connect(self._fortschritt)
+
+        def ende(erfolg, wert):
+            self._beschaeftigt = False
+            self.balken.hide()
+            if erfolg:
+                danach(wert)
+            else:
+                self._melde(wert, T.ROT)
+                self._kacheln()
+                self._platz_text()
+                QMessageBox.warning(self, APP_NAME, wert)
+            self._schalter()
+            if self._wartet is not None:
+                w, self._wartet = self._wartet, None
+                self._simulieren(w)
+        a.fertig.connect(lambda w: ende(True, w))
+        a.fehler.connect(lambda t: ende(False, t))
+        a.start()
+
+    def _fortschritt(self, x, text):
+        self.balken.setValue(int(1000 * x))
+        if text:
+            self._melde(text)
+
+    def _objekte_setzen(self, objekte):
+        self.ansicht.zentrum = self.fall.anat.kondylen.mean(0)
+        self.ansicht.schiene_kiefer = self.fall.schiene_kiefer
+        self.ansicht.setze_objekte(objekte)
+
+    def _uebernehmen(self, e):
+        hatte = self.v is not None and self.v.mit is not None
+        self.v, self.karten = e["v"], e["karten"]
+        if "objekte" in e:
+            self._objekte_setzen(e["objekte"])
+        self.ansicht.setze_karten(self.karten)
+        self.bew = Bewegung(self.fall.k, self.v)
+        self.bew.schiene_oben = self.fall.schiene_kiefer == "ok"
+        self.ansicht.geist_lage = self.v.ohne.lage.vektor()
+        if "objekte" in e:
+            self._kacheln()
+            self._platz_text()
+            self._fein_zeigen()
+        if self.v.mit is not None and not hatte:
+            self.prog_knopf["einsetzen"].setChecked(True)
+            self.var_knopf["mit"].setChecked(True)
+            self.zeit = 0.0
+        elif self.v.mit is None:
+            if self.prog.checkedButton().property("k") == "einsetzen":
+                self.prog_knopf["pressen"].setChecked(True)
+            self.var_knopf["ohne"].setChecked(True)
+        self._ergebnis()
+        self._schalter()
+        self._melde("Fertig berechnet")
+        self._zeichnen(True)
+
+    # ------------------------------------------------------------------ Texte
+    def _melde(self, text, farbe=None):
+        self.status.setText(text)
+        self.status.setStyleSheet(f"color:{farbe or T.TEXT}")
+
+    def _schalter(self):
+        frei = not self._beschaeftigt
+        scans = any(self.fall.scan.values())
+        mit = self.v is not None and self.v.mit is not None
+        for b in (self.b_bsp, *self.sitz.buttons()):
+            b.setEnabled(frei)
+        self.b_tausch.setEnabled(frei and scans)
+        self.b_neu.setEnabled(frei and (scans or self.fall.schiene is not None))
+        self.prog_knopf["einsetzen"].setEnabled(mit)
+        self.prog_knopf["einsetzen"].setToolTip("" if mit else "Zuerst eine Knirschschiene laden")
+        ein = self.prog.checkedButton().property("k") == "einsetzen"
+        self.var_knopf["ohne"].setEnabled(not ein)
+        self.var_knopf["mit"].setEnabled(mit and not ein)
+        self.var_knopf["geteilt"].setEnabled(mit and not ein)
+        self.b_csv.setEnabled(self.v is not None)
+        self.h_sockel.setEnabled(frei and scans)
+        self.h_geist.setEnabled(mit)
+        self.ansicht.hinweis = "" if scans or self.fall.schiene is not None else \
+            "Ober- und Unterkiefer-Scan (.stl) hierher ziehen – oder links „Beispiel laden“"
+        s = self.fein_teil.currentData()
+        da = self.fall.schiene is not None if s == "schiene" else self.fall.scan[s] is not None
+        for f in self.fein + [self.b_fein0]:
+            f.setEnabled(da and frei)
+
+    def _kacheln(self):
+        f = self.fall
+        for k in ("ok", "uk"):
+            n = f.scan[k]
+            self.kachel[k].setze(n.name if n else "", f"{len(n.F) // 1000} Tsd. Dreiecke" if n else "",
+                                 "ok" if n else "")
+        n = f.schiene
+        gut = f.guete["schiene"]
+        schlecht = gut is not None and (gut[0] < 0.3 or gut[1] > 0.7)
+        self.kachel["schiene"].setze(n.name if n else "", f"{len(n.F) // 1000} Tsd. Dreiecke" if n else "",
+                                     ("warnung" if schlecht else "ok") if n else "")
+
+    def _platz_text(self):
+        f = self.fall
+        z = []
+        fw = {"ok": T.TEAL, "hinweis": T.GEDAEMPFT, "warnung": T.AMBER}
+        for m in f.meldungen:
+            z.append(f'<p style="margin:0 0 5px 0"><span style="color:{fw[m.art]}">■</span> '
+                     f'<span style="color:{T.AMBER if m.art == "warnung" else T.TEXT}">{m.text}</span></p>')
+        if any(f.scan.values()):
+            z.append(f'<p style="margin:0;color:{T.GEDAEMPFT}">Schädelgröße an den Zahnbogen angepasst: '
+                     f'{zahl((f.anat.skala - 1) * 100, 0, True)} %</p>')
+        if f.guete["schiene"]:
+            z.append(f'<p style="margin:0;color:{T.GEDAEMPFT}">Spalt Schiene–Zähne: '
+                     f'{zahl(f.guete["schiene"][1], 2)} mm</p>')
+        self.l_platz.setText("".join(z) or "Noch keine Scans geladen. Angezeigt wird der Modellschädel mit "
+                                           "eigenen Zähnen.")
+
+    def _ergebnis(self):
+        v, k = self.v, self.fall.k
+        schl = k.schliesser
+        so = v.ohne.muskelkraft[schl].sum()
+        go = sum(v.ohne.gelenkdruck)
+        mit = v.mit
+        if mit is None:
+            self.kz["front"].setze("–", "Schiene laden", T.GEDAEMPFT)
+            self.kz["molar"].setze("–", "Schiene laden", T.GEDAEMPFT)
+            self.kz["muskel"].setze(f"{so:.0f} N", f"für {v.ohne.bisskraft:.0f} N Beißkraft")
+            self.kz["gelenk"].setze(f"{go:.0f} N", f"R {v.ohne.gelenkdruck[0]:.0f} · L {v.ohne.gelenkdruck[1]:.0f} N")
+            t = f"Ohne Schiene beißen die Zähne mit {v.ohne.bisskraft:.0f} N zusammen."
+        else:
+            sm = mit.muskelkraft[schl].sum()
+            gm = sum(mit.gelenkdruck)
+            self.kz["front"].setze(f"{zahl(v.hebung_front)} mm", "an den Schneidezähnen")
+            self.kz["molar"].setze(f"{zahl(np.mean(v.hebung_molar))} mm",
+                                   f"R {zahl(v.hebung_molar[0])} · L {zahl(v.hebung_molar[1])} mm")
+            dm, dg = (sm / so - 1) * 100, (gm / go - 1) * 100
+            fw = lambda d: T.TEAL if d < -0.5 else T.ROT if d > 0.5 else T.TEXT    # noqa: E731
+            self.kz["muskel"].setze(f"{zahl(dm, 0, True)} %", f"{so:.0f} → {sm:.0f} N", fw(dm))
+            self.kz["gelenk"].setze(f"{zahl(dg, 0, True)} %", f"{go:.0f} → {gm:.0f} N", fw(dg))
+            wort = lambda d, a, b, n: (n if abs(d) < 1 else f"{abs(d):.0f} % {a if d < 0 else b}")    # noqa: E731
+            if v.hebung_front > 0.05:
+                t = f"Die Schiene hält den Unterkiefer vorn {zahl(v.hebung_front)} mm tiefer. "
+            else:
+                t = "Die Schiene verändert die Bisshöhe kaum. "
+            if self.c_vergl.currentIndex() == 0 and self.r_ent.value() == 0:
+                t += (f"Für {mit.bisskraft:.0f} N Beißkraft brauchen die Kaumuskeln "
+                      f"{wort(dm, 'weniger', 'mehr', 'gleich viel')} Kraft, die Kiefergelenke tragen "
+                      f"{wort(dg, 'weniger', 'mehr', 'gleich viel')} Druck.")
+            else:
+                t += (f"Die Beißkraft ändert sich von {v.ohne.bisskraft:.0f} auf {mit.bisskraft:.0f} N, die "
+                      f"Kiefergelenke tragen {wort(dg, 'weniger', 'mehr', 'gleich viel')} Druck.")
+            y = v.schneide[1]
+            if abs(y) >= 0.3:
+                t += f" Die unteren Schneidezähne wandern dabei {zahl(abs(y))} mm nach {'hinten' if y < 0 else 'vorn'}."
+            if abs(v.schneide[0]) >= 0.3:
+                t += f" Die Mitte verschiebt sich {zahl(abs(v.schneide[0]))} mm nach " \
+                     f"{'rechts' if v.schneide[0] > 0 else 'links'}."
+        if not v.erreicht:
+            t += f" Mehr als {v.ohne.bisskraft:.0f} N schafft die Modellmuskulatur in diesem Biss nicht."
+        self.l_text.setText(t)
+        self._muskel_tabelle()
+        self.gd.setze(k.gelenk, v.ohne.gelenkweg, mit.gelenkweg if mit else None)
+        Rb = k.Rb
+        U, _ = self.karten["ohne"][1].punkte(9)
+        U = U[np.abs(U[:, 0] - np.median(U[:, 0])) < 40]
+        d = [((e.kontakte @ Rb.T)[:, :2], e.kontaktkraft) if e is not None else None for e in (v.ohne, mit)]
+        self.kb.setze(U[:, :2], *d)
+
+    def _reihen(self, werte):
+        """Mittelwert rechts/links je Muskel für die ersten acht (Schließer + Pterygoideus lateralis)."""
+        return np.asarray(werte)[:16].reshape(8, 2).mean(1)
+
+    def _muskel_tabelle(self):
+        v, k = self.v, self.fall.k
+        dehn = self.c_farbe.currentData() == "dehnung"
+        mit = v.mit
+        zeilen = []
+        for i in range(8):
+            a, b = 2 * i, 2 * i + 2
+            name = MUSKELN[i][1]
+            fo, lo = v.ohne.muskelkraft[a:b], v.ohne.muskellaenge[a:b]
+            fm, lm = (mit.muskelkraft[a:b], mit.muskellaenge[a:b]) if mit else (None, None)
+            lr = k.l_ruhe[a:b]
+            tipp = [f"<b>{name}</b><br>Ohne Schiene: R {fo[0]:.0f} N / L {fo[1]:.0f} N · Länge R {zahl(lo[0])} / "
+                    f"L {zahl(lo[1])} mm · Aktivierung {v.ohne.aktivierung[a:b].mean() * 100:.0f} %"]
+            if mit:
+                tipp.append(f"Mit Schiene: R {fm[0]:.0f} N / L {fm[1]:.0f} N · Länge R {zahl(lm[0])} / L {zahl(lm[1])} mm"
+                            f" · Aktivierung {mit.aktivierung[a:b].mean() * 100:.0f} %")
+            fw = None
+            if dehn:
+                x = abs((lo / lr - 1).mean()) * 100
+                y = (lm / lr - 1).mean() * 100 if mit else None
+                text = f"{zahl(y if mit else (lo / lr - 1).mean() * 100, 1, True)} %"
+                if mit:
+                    fw = T.AMBER if y > 0.5 else T.TEAL if y < -0.5 else None
+                zeilen.append((name, x, None if y is None else abs(y), text, "<br>".join(tipp), fw))
+            else:
+                x, y = fo.mean() / k.fmax[a] * 100, fm.mean() / k.fmax[a] * 100 if mit else None
+                if fo.mean() < 1:
+                    text = "–"
+                elif mit:
+                    d = (fm.mean() / fo.mean() - 1) * 100
+                    text = f"{fo.mean():.0f}→{fm.mean():.0f} N {zahl(d, 0, True).rjust(3)} %"
+                    fw = T.TEAL if d < -2.5 else T.ROT if d > 2.5 else None
+                else:
+                    text = f"{fo.mean():.0f} N"
+                zeilen.append((name, x, y, text, "<br>".join(tipp), fw))
+        grau, am, te = "#7B8594", T.AMBER, T.TEAL
+        leg = f'<span style="color:{grau}">■</span> ohne'
+        if mit:
+            leg += f' &nbsp;<span style="color:{am}">■</span> mit Schiene'
+        leg += f' &nbsp;<span style="color:{te}">|</span> Animation'
+        art = "Längenänderung gegenüber dem Schlussbiss" if dehn else "Kraft je Seite in % der Höchstkraft"
+        self.l_muskel.setText(f"{art}<br>{leg}")
+        self.mb.setze(zeilen, 15.0 if dehn else 100.0)
+
+    # ------------------------------------------------------------------ Animation
+    def _programm_gewechselt(self):
+        self.zeit = 0.0
+        self._schalter()
+        self._zeichnen(True)
+
+    def _abspielen(self):
+        self.laeuft = not self.laeuft
+        self.b_play.setText("Pause" if self.laeuft else "Abspielen")
+        self._uhr.restart()
+
+    def _zeit_ziehen(self):
+        self.laeuft = False
+        self.b_play.setText("Abspielen")
+
+    def _zeit_gezogen(self, x):
+        self.zeit = x / 1000 * DAUER[self.prog.checkedButton().property("k")] * 0.9999
+        self._zeichnen(True)
+
+    def _takt(self):
+        dt = min(self._uhr.restart() / 1000, 0.1)
+        # Während gerechnet wird, steht die Animation – sonst bremst das Zeichnen die Berechnung aus
+        if not self.laeuft or self.bew is None or self._beschaeftigt or not self.isVisible():
+            return
+        self.zeit += dt * self.r_tempo.value() / 10
+        self._zeichnen()
+
+    def _farbwerte(self, z, variante):
+        """Muskelfarben + Legende je nach gewählter Darstellung."""
+        art = self.c_farbe.currentData()
+        b = self.bew
+        d = b.veraenderung()
+        grenze = max(0.05, np.ceil(np.abs(d).max() * 20 - 1e-6) / 20)
+        delta = verlauf(0.5 + 0.5 * d / grenze, UNTERSCHIED)
+        spann = verlauf(b.anspannung(z) / SPANN_MAX, SPANNUNG)
+        leg_s = ("Anspannung", [(tuple(verlauf(x, SPANNUNG)), t) for x, t in
+                                ((0, "0 %"), (.3, None), (.6, None), (.85, None), (1, f"{SPANN_MAX * 100:.0f} %"))])
+        g = f"{grenze * 100:.0f} %"
+        leg_d = ("Kraft mit Schiene", [(tuple(verlauf(x, UNTERSCHIED)), t) for x, t in
+                                       ((0, "−" + g), (.5, "gleich"), (1, "+" + g))])
+        if art == "dehnung":
+            f = verlauf(0.5 + 0.5 * b.dehnung(z) / DEHN_MAX, UNTERSCHIED)
+            return f, ("Länge des Muskels", [(tuple(verlauf(x, UNTERSCHIED)), t) for x, t in
+                                             ((0, "−15 %"), (.5, "wie im Biss"), (1, "+15 %"))])
+        if art == "delta":
+            if variante == "ohne":
+                return verlauf(np.full(len(d), 0.5), UNTERSCHIED), leg_d
+            return delta, leg_d
+        if z.differenz > 0:
+            return spann * (1 - z.differenz) + delta * z.differenz, leg_d if z.differenz > 0.5 else leg_s
+        return spann, leg_s
+
+    def _zeichnen(self, sofort=False):
+        if self.bew is None:
+            return
+        prog = self.prog.checkedButton().property("k")
+        var = self.var.checkedButton().property("k")
+        d = DAUER[prog]
+        if prog == "einsetzen":
+            liste = ["mit"]
+        else:
+            liste = ["ohne", "mit"] if var == "geteilt" else [var]
+        bilder, leg = [], None
+        k = self.fall.k
+        for vn in liste:
+            z = self.bew.zustand(prog, self.zeit, vn)
+            if self.h_geist.isChecked() and vn == "mit" and z.schiene > 0.5:
+                z.geist = 1.0
+            f, leg = self._farbwerte(z, vn)
+            lam = z.laenge / k.l_ruhe
+            bauch = 1.7 * z.akt * k.schliesser + (1 / np.sqrt(np.maximum(lam, 0.5)) - 1) * 7.0
+            marken = []
+            if self.h_werte.isChecked():
+                marken = self._marken(z, prog)
+            titel = {"ohne": "OHNE SCHIENE", "mit": "MIT SCHIENE"}[vn] if prog != "einsetzen" else ""
+            bilder.append(Bild(z, f, bauch, titel, marken))
+        self.ansicht.bilder = bilder
+        self.ansicht.legende = leg
+        self.ansicht.update()
+        if not self.r_zeit.isSliderDown():
+            self.r_zeit.setValue(int(1000 * (self.zeit % d) / d))
+        self._bild_nr += 1
+        if sofort or self._bild_nr % 3 == 0:
+            z = bilder[-1].zustand
+            if self.c_farbe.currentData() == "dehnung":
+                w = np.abs(self._reihen(self.bew.dehnung(z))) * 100
+            else:
+                w = self._reihen(self.bew.anspannung(z)) * 100
+            self.mb.setze_live(w)
+            L = Lage.aus(z.lage)
+            self.gd.setze_live([L.anwenden(c, k.zentrum) - c for c in k.kondylen])
+
+    def _marken(self, z, prog):
+        k, v = self.fall.k, self.v
+        L = Lage.aus(z.lage)
+        aus = []
+        p = L.anwenden(k.inzisal, k.zentrum)
+        a = v.ohne.lage.anwenden(k.inzisal, k.zentrum)
+        d = k.Rb @ (p - a)
+        if prog == "oeffnen" or (prog == "einsetzen" and z.schiene < 0.99 and -d[2] > 6):
+            if -d[2] > 1:
+                aus.append((p, f"offen {zahl(-d[2], 0)} mm", T.TEXT))
+        elif prog in ("knirschen", "vorschub"):
+            s = d[0] if prog == "knirschen" else d[1] - (v.schneide[1] if z.schiene > .5 and v.schneide is not None else 0)
+            aus.append((p, f"{zahl(abs(s))} mm", T.TEXT))
+        elif z.schiene > 0.99 and z.kontakt == "mit":
+            aus.append((p, f"↓ {zahl(v.hebung_front)} mm", T.AMBER))
+        if z.schiene > 0.99 and z.kontakt == "mit" and self.ansicht.kam.abstand < 330 and prog in ("einsetzen", "pressen"):
+            g = self.ansicht.kam.gier % 360
+            s = 0 if g < 180 else 1
+            w = np.asarray(v.mit.gelenkweg[s]) - np.asarray(v.ohne.gelenkweg[s])
+            c = L.anwenden(k.kondylen[s], k.zentrum)
+            aus.append((c, f"Gelenk {zahl(float(np.linalg.norm(w)), 2)} mm", T.AMBER))
+        return aus
+
+    # ------------------------------------------------------------------ Anzeige
+    def _farbe_gewechselt(self):
+        if self.v is not None:
+            self._muskel_tabelle()
+            self._zeichnen(True)
+
+    def _sicht(self, s, x):
+        self.ansicht.sicht[s] = x
+        self.ansicht.update()
+
+    def _sockel(self, an):
+        self.fall.sockel_weg = an
+        self.ansicht.ersetze({"scan_ok", "scan_uk", "schiene"}, scan_objekte(self.fall, False))
+
+    def _kontakt_an(self, an):
+        self.ansicht.kontaktfolie = an
+        self.ansicht.update()
+
+    def _grafik_fehler(self, text):
+        """Ohne OpenGL 3.3 (z. B. Fernzugriff, alte Treiber): Neustart mit Software-Darstellung anbieten."""
+        if self.__dict__.get("_grafik_gemeldet"):
+            return
+        self._grafik_gemeldet = True
+        if sys.platform != "win32" or "--software" in sys.argv:
+            QMessageBox.critical(self, APP_NAME, text)
+            return
+        m = QMessageBox.question(self, APP_NAME, "Die Grafikkarte stellt kein OpenGL 3.3 bereit. Soll das Programm mit "
+                                                 "der langsameren Software-Darstellung neu starten?")
+        if m == QMessageBox.Yes:
+            os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+            arg = [] if getattr(sys, "frozen", False) else [os.path.abspath(sys.argv[0])]
+            QProcess.startDetached(sys.executable, arg + ["--software"])
+            self.close()
+
+    # ------------------------------------------------------------------ Speichern
+    def bild_speichern(self):
+        im = self.ansicht.grabFramebuffer()
+        p, _ = QFileDialog.getSaveFileName(self, "Bild speichern", os.path.join(self._ordner(), "Kiefer-Studio.png"),
+                                           "PNG-Bild (*.png)")
+        if p:
+            if not p.lower().endswith(".png"):
+                p += ".png"
+            if im.save(p):
+                self._melde(f"Bild gespeichert: {os.path.basename(p)}")
+            else:
+                QMessageBox.warning(self, APP_NAME, "Das Bild konnte dort nicht gespeichert werden.")
+
+    def werte_tabelle(self):
+        v, k = self.v, self.fall.k
+        mit = v.mit
+        z = [["Kiefer-Studio-MK1", f"v{__version__}", "", ""], ["Wert", "Einheit", "Ohne Schiene", "Mit Schiene"]]
+
+        def r(name, einheit, a, b, n=1):
+            z.append([name, einheit, zahl(a, n).replace("−", "-"), zahl(b, n).replace("−", "-") if b is not None else ""])
+        r("Beißkraft", "N", v.ohne.bisskraft, mit and mit.bisskraft)
+        if mit:
+            r("Bisshebung vorn", "mm", 0, v.hebung_front, 2)
+            r("Bisshebung Backenzahn rechts", "mm", 0, v.hebung_molar[0], 2)
+            r("Bisshebung Backenzahn links", "mm", 0, v.hebung_molar[1], 2)
+            for n, x in zip(("seitlich (rechts +)", "vor (+) / zurück (-)"), v.schneide[:2]):
+                r(f"Schneidezahnpunkt {n}", "mm", 0, x, 2)
+        for i, s in enumerate(("rechts", "links")):
+            r(f"Gelenkdruck {s}", "N", v.ohne.gelenkdruck[i], mit and mit.gelenkdruck[i])
+            for j, a in enumerate(("seitlich", "vor/zurück", "hoch/tief")):
+                r(f"Gelenkkopf {s} {a}", "mm", v.ohne.gelenkweg[i][j], mit and mit.gelenkweg[i][j], 2)
+        for i, m in enumerate(k.muskeln):
+            n = f"{m.name} {'rechts' if m.seite == 'R' else 'links'}"
+            r(n + ": Kraft", "N", v.ohne.muskelkraft[i], mit and mit.muskelkraft[i])
+            r(n + ": Aktivierung", "%", v.ohne.aktivierung[i] * 100, mit and mit.aktivierung[i] * 100)
+            r(n + ": Länge", "mm", v.ohne.muskellaenge[i], mit and mit.muskellaenge[i], 2)
+        return z
+
+    def werte_speichern(self):
+        p, _ = QFileDialog.getSaveFileName(self, "Werte speichern", os.path.join(self._ordner(), "Kiefer-Studio.csv"),
+                                           "CSV-Tabelle (*.csv)")
+        if not p:
+            return
+        if not p.lower().endswith(".csv"):
+            p += ".csv"
+        try:
+            with open(p, "w", encoding="utf-8-sig", newline="") as f:
+                f.write("\r\n".join(";".join(z) for z in self.werte_tabelle()) + "\r\n")
+            self._melde(f"Werte gespeichert: {os.path.basename(p)}")
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Die Datei konnte nicht gespeichert werden ({e.strerror}).")
+
+    def _info(self):
+        m = QMessageBox(self)
+        m.setWindowTitle(f"{APP_NAME} · v{__version__}")
+        m.setTextFormat(Qt.RichText)
+        m.setText(f"<b>{APP_NAME}</b> · Version {__version__}<br><br>"
+                  "Maus: links drehen · rechts verschieben · Rad zoomen · Doppelklick zurück<br>"
+                  "Leertaste: Animation anhalten/abspielen · Strg+S: Bild speichern")
+        m.setInformativeText(
+            HINWEIS + "<br><br>Ob mit einer Schiene weniger gepresst wird, hängt von der Person ab und lässt sich nicht "
+            "aus der Form berechnen. Dafür gibt es den Regler „Angenommene Entspannung“.<br><br>"
+            "Schädel und Muskeln: BodyParts3D, © The Database Center for Life Science, CC BY 4.0 (bearbeitet). "
+            "Quellen der Muskelwerte: siehe README.")
+        m.exec()
+
+    def closeEvent(self, e):
+        QSettings().setValue("fenster/geometrie", self.saveGeometry())
+        self.takt.stop()
+        if self.arbeiter is not None and self.arbeiter.isRunning():
+            self.arbeiter.wait(8000)
+        self.ansicht.aufraeumen()
+        super().closeEvent(e)
+
+
+def dunkle_titelleiste(fenster):
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            w = ctypes.c_int(1)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(int(fenster.winId()), 20, ctypes.byref(w), 4)
+        except Exception:                                                # noqa: BLE001
+            pass

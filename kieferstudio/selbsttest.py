@@ -1,0 +1,103 @@
+"""Selbsttest für die fertige exe: rechnet das Beispiel komplett durch und öffnet das Fenster."""
+import os
+import sys
+import time
+import traceback
+
+
+def pruefen(schreibe):
+    import numpy as np
+
+    from . import APP_NAME, __version__
+    from .anatomie import Anatomie, datenordner
+    from .fall import Fall
+    from .netz import lade_stl
+
+    fehler = []
+
+    def soll(name, ok, wert=""):
+        schreibe(f"[{'OK' if ok else 'FEHLER'}] {name} {wert}")
+        if not ok:
+            fehler.append(name)
+
+    schreibe(f"{APP_NAME} v{__version__} · Python {sys.version.split()[0]} · {sys.platform}")
+    t = time.time()
+    f = Fall(Anatomie.laden())
+    soll("Schädelmodell geladen", len(f.basis.teile) > 60, f"{len(f.basis.teile)} Teile")
+    o = os.path.join(datenordner(), "beispiele")
+    n = {k: lade_stl(os.path.join(o, d))[0] for k, d in
+         (("ok", "Beispiel_Oberkiefer.stl"), ("uk", "Beispiel_Unterkiefer.stl"),
+          ("schiene", "Beispiel_Knirschschiene_Oberkiefer.stl"))}
+    f.setze_scan("ok", n["ok"])
+    f.setze_scan("uk", n["uk"])
+    f.scans_platzieren()
+    soll("Oberkiefer platziert", f.guete["ok"] < 1.5, f"{f.guete['ok']:.2f} mm")
+    soll("Unterkiefer platziert", f.guete["uk"] < 1.5, f"{f.guete['uk']:.2f} mm")
+    f.setze_schiene(n["schiene"], "ok")
+    f.schiene_platzieren()
+    soll("Schiene sitzt", f.guete["schiene"][0] > 0.4 and f.guete["schiene"][1] < 0.5,
+         f"{f.guete['schiene'][0] * 100:.0f} % der Kronen, Spalt {f.guete['schiene'][1]:.2f} mm")
+    v = f.simulieren(250.0)
+    soll("Beißkraft ohne Schiene", abs(v.ohne.bisskraft - 250) < 5, f"{v.ohne.bisskraft:.1f} N")
+    soll("Beißkraft mit Schiene", abs(v.mit.bisskraft - 250) < 5, f"{v.mit.bisskraft:.1f} N")
+    soll("Bisshebung", 2.5 < v.hebung_front < 6, f"{v.hebung_front:.2f} mm")
+    soll("Kräftegleichgewicht", max(v.ohne.rest, v.mit.rest) < 0.5, f"{max(v.ohne.rest, v.mit.rest):.3f} N")
+    soll("Knirschbewegungen", len(v.knirschen) == 6 and all(np.isfinite(L).all() for _, L in v.knirschen.values()))
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from .fenster import Hauptfenster
+    from .thema import QSS
+    QCoreApplication.setOrganizationName("Kiefer-Studio-Test")
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
+    app.setStyleSheet(QSS)
+    w = Hauptfenster(mit_3d=False)
+    w.show()
+
+    def warten(ms):
+        s = QEventLoop()
+        QTimer.singleShot(ms, s.quit)
+        s.exec()
+    warten(200)
+    ende = time.time() + 120
+    while (w._beschaeftigt or w.v is None) and time.time() < ende:
+        warten(50)
+    w.beispiel()
+    warten(200)
+    while w._beschaeftigt and time.time() < ende:
+        warten(50)
+    soll("Fenster rechnet das Beispiel", w.v is not None and w.v.mit is not None, w.status.text())
+    z = w.werte_tabelle() if w.v is not None else []
+    soll("Wertetabelle", len(z) > 60, f"{len(z)} Zeilen")
+    for p, d in (("einsetzen", 17), ("knirschen", 6.4), ("vorschub", 4.4), ("oeffnen", 4.6), ("pressen", 3.2)):
+        w.prog_knopf[p].setChecked(True)
+        for i in range(12):
+            w.zeit = d * i / 12
+            w._zeichnen(True)
+    soll("Alle Animationen", True)
+    w.close()
+    schreibe(f"Dauer {time.time() - t:.1f} s · {len(fehler)} Fehler")
+    return fehler
+
+
+def laufen(protokoll=None):
+    zeilen = []
+
+    def schreibe(x):
+        zeilen.append(x)
+        try:
+            print(x, flush=True)
+        except Exception:                                                # noqa: BLE001
+            pass                    # exe ohne Konsole
+    try:
+        fehler = pruefen(schreibe)
+    except Exception:                                                    # noqa: BLE001
+        schreibe(traceback.format_exc())
+        fehler = ["Abbruch"]
+    if protokoll:
+        with open(protokoll, "w", encoding="utf-8") as f:
+            f.write("\n".join(zeilen) + "\n")
+    return 1 if fehler else 0

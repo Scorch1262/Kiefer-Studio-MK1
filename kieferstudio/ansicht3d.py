@@ -1,0 +1,689 @@
+"""3D-Ansicht (OpenGL 3.3): Schädel, Unterkiefer, Muskeln, Scans, Schiene, Kontaktfolie."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+from PySide6.QtCore import QElapsedTimer, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QLinearGradient, QMatrix3x3, QMatrix4x4, QPainter, QPen,
+                           QSurfaceFormat, QVector2D, QVector3D, QVector4D)
+from PySide6.QtOpenGL import (QOpenGLBuffer, QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat,
+                              QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture,
+                              QOpenGLVersionFunctionsFactory, QOpenGLVersionProfile, QOpenGLVertexArrayObject)
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from shiboken6 import VoidPtr
+
+from . import thema as T
+from .mechanik import Lage
+
+GL_DEPTH, GL_COLOR, GL_STENCIL = 0x100, 0x4000, 0x400
+GL_TRI, GL_UINT, GL_FLOAT = 4, 0x1405, 0x1406
+
+VERT = """#version 330 core
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNor;
+layout(location=2) in vec2 aAoW; layout(location=3) in vec3 aTeil;
+uniform mat4 uVP, uM, uMand; uniform int uMuskel; uniform float uBauch0, uBauch1, uBauch2;
+out vec3 vPos, vNor, vTeil; out float vAo, vW;
+void main(){
+  vec4 p; vec3 n;
+  if(uMuskel==1){
+    float w=aAoW.y;
+    p=mix(vec4(aPos,1), uMand*vec4(aPos,1), w);
+    n=normalize(mix(aNor, mat3(uMand)*aNor, w));
+    p.xyz+=n*(uBauch0*aTeil.x+uBauch1*aTeil.y+uBauch2*aTeil.z)*4.0*w*(1.0-w);
+  } else { p=uM*vec4(aPos,1); n=mat3(uM)*aNor; }
+  vPos=p.xyz; vNor=n; vTeil=aTeil; vAo=aAoW.x; vW=aAoW.y;
+  gl_Position=uVP*p;
+}"""
+
+FRAG = """#version 330 core
+in vec3 vPos, vNor, vTeil; in float vAo, vW; out vec4 aus;
+uniform vec3 uFarbe0, uFarbe1, uFarbe2, uAuge, uRechts, uOben; uniform float uAlpha, uGlanz, uRand;
+uniform int uMuskel, uKontakt; uniform mat3 uRb; uniform mat4 uMandInv; uniform sampler2D uKarte;
+uniform vec4 uKarteG;                      // x0, y0, Zelle, Schwelle
+uniform vec2 uKarteN; uniform float uInnen, uSchatten;
+void main(){
+  vec3 N=normalize(vNor), V=normalize(uAuge-vPos);
+  bool hinten=dot(N,V)<0.0; if(hinten) N=-N;
+  vec3 c=uFarbe0*vTeil.x+uFarbe1*vTeil.y+uFarbe2*vTeil.z;
+  if(uMuskel==1){
+    float sehne=smoothstep(0.90,1.0,vW)+smoothstep(0.10,0.0,vW)*0.6; c=mix(c,vec3(0.80,0.74,0.68),sehne*0.35); }
+  if(hinten) c*=uInnen;
+  float ao=mix(1.0,vAo,0.92*uSchatten); ao=ao*ao*(3.0-2.0*ao)*0.35+ao*0.65;
+  if(uKontakt>0){
+    vec3 b; float g;
+    if(uKontakt==2) b=uRb*vPos; else b=uRb*(uMandInv*vec4(vPos,1)).xyz;
+    vec2 uv=((b.xy-uKarteG.xy)/uKarteG.z+0.5)/uKarteN;
+    if(uv.x>0.0&&uv.y>0.0&&uv.x<1.0&&uv.y<1.0){
+      float h=texture(uKarte,uv).r;
+      g=(uKontakt==2)?(h-b.z):(b.z-h);
+      vec3 nb=uRb*(hinten?-N:N); float zu=(uKontakt==2)?nb.z:-nb.z;
+      if(abs(h)<500.0 && zu>0.12 && g>-1.2 && g<0.55){
+        vec3 k=mix(vec3(1.0,0.16,0.14),vec3(1.0,0.72,0.30),smoothstep(0.02,0.16,g));
+        k=mix(k,vec3(0.21,0.82,0.73),smoothstep(0.18,0.34,g));
+        float a=(1.0-smoothstep(0.30,0.55,g))*0.92; c=mix(c,k,a); ao=mix(ao,1.0,a*0.5);
+      }
+    }
+  }
+  vec3 L1=normalize(V*0.55+uOben*0.62-uRechts*0.50), L2=normalize(V*0.6+uRechts*0.8-uOben*0.05);
+  float d1=max(dot(N,L1),0.0), d2=max(dot(N,L2),0.0), kopf=max(dot(N,V),0.0);
+  vec3 licht=vec3(1.0,0.965,0.91)*d1*0.64+vec3(0.72,0.84,0.95)*d2*0.20+vec3(0.98)*kopf*0.13;
+  vec3 umg=mix(vec3(0.13,0.125,0.13),vec3(0.27,0.28,0.30),0.5+0.5*dot(N,uOben));
+  float sp=pow(max(dot(N,normalize(L1+V)),0.0),42.0)*uGlanz;
+  float fr=pow(1.0-kopf,3.0);
+  vec3 f=c*(licht*mix(1.0,ao,0.55)+umg*ao*1.15)+vec3(1.0,0.97,0.92)*sp*ao+vec3(0.45,0.62,0.68)*fr*uRand*ao;
+  float a=uAlpha; if(uAlpha<0.995) a=clamp(uAlpha+fr*0.45,0.0,1.0);
+  aus=vec4(pow(f,vec3(0.92)),a);
+}"""
+
+
+def oberflaechenformat():
+    f = QSurfaceFormat()
+    f.setVersion(3, 3)
+    f.setProfile(QSurfaceFormat.CoreProfile)
+    f.setDepthBufferSize(24)
+    f.setSwapInterval(1)
+    return f
+
+
+@dataclass
+class Objekt:
+    """Ein zeichnbares Teil. art: 'fest', 'uk', 'muskel', 'schiene'."""
+    name: str
+    gruppe: str
+    art: str
+    V: np.ndarray
+    F: np.ndarray
+    N: np.ndarray
+    ao: np.ndarray
+    w: np.ndarray = None
+    p: np.ndarray = None
+    farbe: tuple = (0.9, 0.86, 0.78)
+    glanz: float = 0.10
+    kontakt: int = 0                 # 1 = Oberkieferseite, 2 = Unterkieferseite
+    muskel: tuple = None             # Indizes der (bis zu drei) Muskelanteile
+    innen: float = 0.55
+    farbe2: tuple = (0.78, 0.46, 0.44)      # Zahnfleischanteil (Spalte 2 von p)
+    vao: object = None
+    vbo: object = None
+    ebo: object = None
+    zahl: int = 0
+
+
+@dataclass
+class Bild:
+    """Was in einem Teilfenster zu sehen ist."""
+    zustand: object = None
+    farben: np.ndarray = None        # (n Muskeln, 3)
+    bauch: np.ndarray = None         # Vorwölbung in mm
+    titel: str = ""
+    marken: list = field(default_factory=list)       # [(Punkt, Text, Farbe)]
+
+
+class Kamera:
+    def __init__(self):
+        self.ziel = np.array([0.0, 18.0, 4.0])
+        self.abstand = 610.0
+        self.gier, self.nick = 52.0, 1.0         # Grad; 0 = von vorn, + = von rechts
+
+    def vektor(self):
+        return np.concatenate([self.ziel, [self.abstand, self.gier, self.nick]])
+
+    def setzen(self, v):
+        self.ziel = np.array(v[:3], float)
+        self.abstand, self.gier, self.nick = map(float, v[3:])
+
+    def achsen(self):
+        g, n = np.radians(self.gier), np.radians(self.nick)
+        zu = np.array([np.sin(g) * np.cos(n), np.cos(g) * np.cos(n), np.sin(n)])     # Ziel -> Auge
+        rechts = np.array([-np.cos(g), np.sin(g), 0.0])
+        oben = np.cross(zu, rechts)
+        return zu, rechts, oben
+
+    def matrix(self, seitenverhaeltnis):
+        zu, rechts, oben = self.achsen()
+        auge = self.ziel + zu * self.abstand
+        S = np.eye(4)
+        S[0, :3], S[1, :3], S[2, :3] = rechts, oben, zu
+        S[:3, 3] = -S[:3, :3] @ auge
+        f = 1 / np.tan(np.radians(24.0) / 2)
+        if seitenverhaeltnis < 1:
+            f *= seitenverhaeltnis
+        nah, fern = max(self.abstand - 260, 4.0), self.abstand + 320
+        P = np.zeros((4, 4))
+        P[0, 0], P[1, 1] = f / seitenverhaeltnis, f
+        P[2, 2], P[2, 3] = (fern + nah) / (nah - fern), 2 * fern * nah / (nah - fern)
+        P[3, 2] = -1
+        return P @ S, auge
+
+
+BLICKE = {
+    "schraeg": ("Schräg", [0, 18, 4, 610, 52, 1]),
+    "vorn": ("Vorn", [0, 30, 2, 610, 0, 0]),
+    "rechts": ("Rechts", [0, 6, 6, 640, 90, 0]),
+    "links": ("Links", [0, 6, 6, 640, -90, 0]),
+    "zaehne": ("Zähne", [0, 62, -38, 235, 24, 1]),
+    "gelenk": ("Gelenk", [40, 8, -10, 200, 78, 4]),
+    "kauflaeche": ("Kaufläche", [0, 60, -46, 235, 180, 80]),
+    "unten": ("Unten", [0, 40, -30, 420, 0, -62]),
+}
+
+
+class Ansicht3D(QOpenGLWidget):
+    dateien = Signal(list)
+    fehler = Signal(str)
+
+    def __init__(self, eltern=None):
+        super().__init__(eltern)
+        self.setAccessibleName("3D-Ansicht")
+        self.setAcceptDrops(True)
+        self.setMinimumSize(420, 320)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.kam = Kamera()
+        self.objekte = []
+        self._neu, self._weg = [], []
+        self.sicht = {"schaedel": 1.0, "mandibula": 1.0, "muskel": 1.0, "schiene": 0.72, "mundboden": 0.0,
+                      "zahnfleisch": 1.0}
+        self.kontaktfolie = True
+        self.bilder = [Bild()]
+        self.karten = {}                      # 'ohne'/'mit' -> (OK, UK)
+        self._tex = {}
+        self._tex_neu = False
+        self.Rb = np.eye(3)
+        self.zentrum = np.zeros(3)
+        self.schiene_kiefer = "ok"
+        self.legende = None                   # (Titel, [(Farbe, Text) ...]) Verlauf
+        self.hinweis = ""
+        self.bereit = False
+        self.g = None
+        self._fbo = self._fbo_tiefe = None
+        self._maus = None
+        self._ziel = None
+        self._uhr = QElapsedTimer()
+        self._kamtimer = QTimer(self)
+        self._kamtimer.setInterval(16)
+        self._kamtimer.timeout.connect(self._kamera_schritt)
+        self.drop_aktiv = False
+        self.nur_uk = False                   # Blick „Kaufläche“: nur der Unterkiefer
+
+    # ------------------------------------------------------------------ Inhalte
+    def setze_objekte(self, objekte):
+        """Ersetzt alle Teile (Hochladen erfolgt beim nächsten Zeichnen)."""
+        self._weg += self.objekte
+        self.objekte = objekte
+        self._neu = list(objekte)
+        self.update()
+
+    def ersetze(self, namen, objekte):
+        bleibt = [o for o in self.objekte if o.name not in namen]
+        self._weg += [o for o in self.objekte if o.name in namen]
+        self.objekte = bleibt + objekte
+        self._neu += objekte
+        self.update()
+
+    def setze_karten(self, karten):
+        self.karten = karten or {}
+        self._tex_neu = True
+        self.update()
+
+    # ------------------------------------------------------------------ GL
+    def initializeGL(self):
+        vp = QOpenGLVersionProfile()
+        vp.setVersion(3, 3)
+        vp.setProfile(QSurfaceFormat.CoreProfile)
+        try:
+            self.g = QOpenGLVersionFunctionsFactory.get(vp, self.context())
+        except Exception:                                                # noqa: BLE001
+            self.g = None
+        if self.g is None or not self.g.initializeOpenGLFunctions():
+            self.g = None
+            self.fehler.emit("Die Grafikkarte stellt kein OpenGL 3.3 bereit. Bitte den Grafiktreiber aktualisieren.")
+            return
+        self.prog = QOpenGLShaderProgram()
+        ok = (self.prog.addShaderFromSourceCode(QOpenGLShader.Vertex, VERT)
+              and self.prog.addShaderFromSourceCode(QOpenGLShader.Fragment, FRAG) and self.prog.link())
+        if not ok:
+            txt = self.prog.log()
+            self.g = None
+            self.fehler.emit("Die 3D-Darstellung konnte nicht gestartet werden:\n" + txt)
+            return
+        self.u = {}
+        # Nach einem Kontextwechsel (z. B. Fenster auf anderen Bildschirm) alles neu hochladen
+        for o in self.objekte:
+            o.vao = None
+        self._neu = list(self.objekte)
+        self._tex, self._tex_neu = {}, True
+        self._fbo = self._fbo_tiefe = None
+        self.bereit = True
+
+    def _hochladen(self, o):
+        n = len(o.V)
+        d = np.zeros((n, 11), np.float32)
+        d[:, 0:3], d[:, 3:6] = o.V, o.N
+        d[:, 6] = 1.0 if o.ao is None else o.ao
+        if o.w is not None:
+            d[:, 7] = o.w
+        if o.p is not None:
+            d[:, 8:11] = o.p
+        else:
+            d[:, 8] = 1
+        g = self.g
+        o.vao = QOpenGLVertexArrayObject()
+        o.vao.create()
+        o.vao.bind()
+        o.vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        o.vbo.create()
+        o.vbo.bind()
+        b = d.tobytes()
+        o.vbo.allocate(b, len(b))
+        o.ebo = QOpenGLBuffer(QOpenGLBuffer.IndexBuffer)
+        o.ebo.create()
+        o.ebo.bind()
+        b = np.ascontiguousarray(o.F, np.uint32).tobytes()
+        o.ebo.allocate(b, len(b))
+        for i, (k, ab) in enumerate(((3, 0), (3, 12), (2, 24), (3, 32))):
+            g.glEnableVertexAttribArray(i)
+            g.glVertexAttribPointer(i, k, GL_FLOAT, 0, 44, VoidPtr(ab))
+        o.vao.release()
+        o.vbo.release()
+        o.ebo.release()
+        o.zahl = o.F.size
+
+    def _texturen(self):
+        for t in self._tex.values():
+            t[0].destroy()
+        self._tex = {}
+        for k, (ho, hu) in self.karten.items():
+            for s, h in ((1, hu), (2, ho)):         # Oberkieferseite vergleicht mit UK-Karte und umgekehrt
+                t = QOpenGLTexture(QOpenGLTexture.Target2D)
+                t.setFormat(QOpenGLTexture.R32F)
+                t.setSize(h.H.shape[1], h.H.shape[0])
+                t.setMipLevels(1)
+                t.allocateStorage(QOpenGLTexture.Red, QOpenGLTexture.Float32)
+                t.setData(QOpenGLTexture.Red, QOpenGLTexture.Float32,
+                          np.ascontiguousarray(h.H, np.float32).tobytes())
+                t.setMinMagFilters(QOpenGLTexture.Linear, QOpenGLTexture.Linear)
+                t.setWrapMode(QOpenGLTexture.ClampToEdge)
+                self._tex[(k, s)] = (t, (h.x0, h.y0, h.zelle), (h.H.shape[1], h.H.shape[0]))
+        self._tex_neu = False
+
+    def _ort(self, name):
+        if name not in self.u:
+            self.u[name] = self.prog.uniformLocation(name)
+        return self.u[name]
+
+    def _f(self, n, x):
+        self.prog.setUniformValue1f(self._ort(n), float(x))
+
+    def _i(self, n, x):
+        self.prog.setUniformValue1i(self._ort(n), int(x))
+
+    def _v3(self, n, x):
+        self.prog.setUniformValue(self._ort(n), QVector3D(float(x[0]), float(x[1]), float(x[2])))
+
+    def _m4(self, n, M):
+        self.prog.setUniformValue(self._ort(n), QMatrix4x4(*[float(x) for x in np.asarray(M).ravel()]))
+
+    def paintGL(self):
+        if self.g is None:
+            p = QPainter(self)
+            p.fillRect(self.rect(), QColor(T.FELD))
+            p.end()
+            return
+        g = self.g
+        r = self.devicePixelRatioF()
+        W, H = max(int(self.width() * r), 1), max(int(self.height() * r), 1)
+        for o in self._weg:
+            for t in (o.vao, o.vbo, o.ebo):
+                if t is not None:
+                    t.destroy()
+            o.vao = None
+        self._weg = []
+        for o in self._neu:
+            if o.vao is None:
+                self._hochladen(o)
+        self._neu = []
+        if self._tex_neu:
+            self._texturen()
+        if self._fbo is None or self._fbo.width() != W or self._fbo.height() != H:
+            f = QOpenGLFramebufferObjectFormat()
+            f.setAttachment(QOpenGLFramebufferObject.CombinedDepthStencil)
+            f.setSamples(4)
+            self._fbo = QOpenGLFramebufferObject(W, H, f)
+            self._fbo_tiefe = QOpenGLFramebufferObject(W, H, f)
+        self._fbo.bind()
+        g.glViewport(0, 0, W, H)
+        g.glDisable(0x0C11)
+        c = QColor(T.FELD)
+        g.glClearColor(c.redF(), c.greenF(), c.blueF(), 1)
+        g.glDepthMask(1)
+        g.glColorMask(1, 1, 1, 1)
+        g.glClear(GL_DEPTH | GL_COLOR | GL_STENCIL)
+        g.glEnable(0x0B71)                    # GL_DEPTH_TEST
+        g.glDepthFunc(0x0203)                 # GL_LEQUAL
+        g.glDisable(0x0B44)
+        n = len(self.bilder)
+        self._teile = []
+        for i, bild in enumerate(self.bilder):
+            x0, x1 = W * i // n, W * (i + 1) // n
+            g.glViewport(x0, 0, x1 - x0, H)
+            VP, auge = self.kam.matrix((x1 - x0) / H)
+            self._teile.append((x0 / r, (x1 - x0) / r, VP))
+            if self.objekte:
+                self._zeichne(bild, VP, auge, QRect(x0, 0, x1 - x0, H))
+        self.prog.release()
+        g.glDisable(0x0BE2)
+        g.glDisable(0x0B71)
+        g.glBindFramebuffer(0x8D40, self.defaultFramebufferObject())
+        QOpenGLFramebufferObject.blitFramebuffer(None, QRect(0, 0, W, H), self._fbo, QRect(0, 0, W, H),
+                                                 GL_COLOR, 0x2600)
+        g.glBindFramebuffer(0x8D40, self.defaultFramebufferObject())
+        g.glViewport(0, 0, W, H)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        self._ueberlagern(p)
+        p.end()
+
+    def _zeichne(self, bild, VP, auge, feld):
+        g, z = self.g, bild.zustand
+        self.prog.bind()
+        _, rechts, oben = self.kam.achsen()
+        self._m4("uVP", VP)
+        self._v3("uAuge", auge)
+        self._v3("uRechts", rechts)
+        self._v3("uOben", oben)
+        lage = Lage() if z is None else Lage.aus(z.lage)
+        M = lage.matrix(self.zentrum)
+        self._m4("uMand", M)
+        self._m4("uMandInv", np.linalg.inv(M))
+        self.prog.setUniformValue(self._ort("uRb"), QMatrix3x3([float(x) for x in self.Rb.ravel()]))
+        S = np.eye(4)
+        schiene_da = 0.0
+        if z is not None and z.schiene > 0.01:
+            schiene_da = z.schiene
+            S[:3, 3] = self.Rb.T @ z.schiene_weg
+            if self.schiene_kiefer == "uk":
+                S = M @ S
+        kontakt = z.kontakt if z is not None and self.kontaktfolie else ""
+
+        def alpha(o):
+            if self.nur_uk and (o.art in ("fest", "muskel") or (o.art == "schiene" and self.schiene_kiefer == "ok")):
+                return 0.0
+            a = self.sicht.get(o.gruppe, 1.0)
+            return a * schiene_da if o.gruppe == "schiene" else a
+
+        def eines(o, a, mat=None, farbe=None, ohne_kontakt=False):
+            self._i("uMuskel", 1 if o.art == "muskel" else 0)
+            self._m4("uM", mat if mat is not None else {"fest": np.eye(4), "uk": M, "schiene": S}.get(o.art, np.eye(4)))
+            self._f("uAlpha", a)
+            self._f("uGlanz", o.glanz)
+            self._f("uRand", 0.55 if o.gruppe == "schiene" else 0.16)
+            self._f("uInnen", o.innen)
+            f = [farbe or o.farbe, farbe or o.farbe2, farbe or o.farbe]
+            self._f("uSchatten", 0.0 if farbe else 1.0)
+            if o.muskel is not None and bild.farben is not None:
+                f = [bild.farben[i] if i is not None else o.farbe for i in o.muskel]
+            for i in range(3):
+                self._v3(f"uFarbe{i}", f[i])
+                b = 0.0
+                if o.muskel is not None and bild.bauch is not None and o.muskel[i] is not None:
+                    b = bild.bauch[o.muskel[i]]
+                self._f(f"uBauch{i}", b)
+            t = self._tex.get((kontakt, o.kontakt)) if (o.kontakt and kontakt and not ohne_kontakt) else None
+            self._i("uKontakt", o.kontakt if t else 0)
+            if t:
+                t[0].bind(0)
+                self._i("uKarte", 0)
+                self.prog.setUniformValue(self._ort("uKarteG"), QVector4D(*map(float, t[1]), 0.0))
+                self.prog.setUniformValue(self._ort("uKarteN"), QVector2D(*map(float, t[2])))
+            o.vao.bind()
+            g.glDrawElements(GL_TRI, o.zahl, GL_UINT, VoidPtr(0))
+            o.vao.release()
+
+        g.glDisable(0x0BE2)
+        for o in self.objekte:
+            if alpha(o) >= 0.995:
+                eines(o, 1.0)
+        g.glEnable(0x0BE2)
+        g.glBlendFuncSeparate(0x0302, 0x0303, 1, 0x0303)
+        gruppen = []
+        for name in ("schaedel", "mandibula", "zahnfleisch", "mundboden", "muskel", "schiene"):
+            teil = [(o, alpha(o)) for o in self.objekte if o.gruppe == name and 0.01 < alpha(o) < 0.995]
+            if teil:
+                gruppen.append((teil, None, None))
+        if z is not None and z.geist > 0.01 and getattr(self, "geist_lage", None) is not None:
+            G = Lage.aus(self.geist_lage).matrix(self.zentrum)
+            teil = [(o, 0.34 * z.geist) for o in self.objekte if o.gruppe == "mandibula" and o.art == "uk"]
+            gruppen.append((teil, G, (0.25, 0.86, 0.78)))
+        if gruppen:
+            # Tiefe der undurchsichtigen Teile merken, damit sich durchsichtige Gruppen überlagern
+            QOpenGLFramebufferObject.blitFramebuffer(self._fbo_tiefe, feld, self._fbo, feld, GL_DEPTH, 0x2600)
+            self._fbo.bind()
+        for j, (teil, mat, farbe) in enumerate(gruppen):
+            if j:
+                QOpenGLFramebufferObject.blitFramebuffer(self._fbo, feld, self._fbo_tiefe, feld, GL_DEPTH, 0x2600)
+                self._fbo.bind()
+            g.glColorMask(0, 0, 0, 0)
+            for o, a in teil:
+                eines(o, a, mat, farbe, True)
+            g.glColorMask(1, 1, 1, 1)
+            for o, a in teil:
+                eines(o, a, mat, farbe, mat is not None)
+
+    def aufraeumen(self):
+        """Grafikspeicher freigeben, solange der Kontext noch lebt."""
+        if self.g is None:
+            return
+        self.makeCurrent()
+        for t in self._tex.values():
+            t[0].destroy()
+        for o in self.objekte + self._weg:
+            for t in (o.vao, o.vbo, o.ebo):
+                if t is not None:
+                    t.destroy()
+        self._tex, self.objekte, self._weg = {}, [], []
+        self._fbo = self._fbo_tiefe = None
+        self.doneCurrent()
+        self.g = None
+
+    # ------------------------------------------------------------------ Überlagerung
+    def _ueberlagern(self, p):
+        W, H = self.width(), self.height()
+        for i, (x0, b, VP) in enumerate(self._teile):
+            bild = self.bilder[i]
+            feld = QRectF(x0 + 8, 8, b - 16, H - 16)
+            T.hud_ecken(p, feld)
+            if bild.titel:
+                f = QFont(self.font())
+                f.setPointSizeF(8.5)
+                f.setBold(True)
+                f.setLetterSpacing(QFont.AbsoluteSpacing, 1.6)
+                p.setFont(f)
+                br = p.fontMetrics().horizontalAdvance(bild.titel) + 20
+                p.setPen(Qt.NoPen)
+                p.setBrush(T.farbe(T.FELD, 200))
+                p.drawRoundedRect(QRectF(x0 + 16, 15, br, 24), 5, 5)
+                p.setPen(QColor(T.AMBER if bild.titel.startswith("MIT") else T.TEXT))
+                p.drawText(QRectF(x0 + 26, 15, br, 24), Qt.AlignLeft | Qt.AlignVCenter, bild.titel)
+            z = bild.zustand
+            if z is not None and z.text:
+                f = QFont(self.font())
+                f.setPointSizeF(12 if len(self.bilder) == 1 else 10)
+                f.setBold(True)
+                p.setFont(f)
+                bx = p.fontMetrics().horizontalAdvance(z.text) + 28
+                rr = QRectF(x0 + (b - bx) / 2, H - 58, bx, 30)
+                p.setPen(QPen(QColor(T.LINIE2), 1))
+                p.setBrush(T.farbe(T.KARTE, 225))
+                p.drawRoundedRect(rr, 6, 6)
+                p.setPen(QColor(T.TEXT))
+                p.drawText(rr, Qt.AlignCenter, z.text)
+            for punkt, text, fw in bild.marken:
+                self._marke(p, VP, x0, b, H, punkt, text, fw)
+        if len(self.bilder) > 1:
+            p.setPen(QPen(QColor(T.LINIE2), 1))
+            for x0, _b, _ in self._teile[1:]:
+                p.drawLine(QPointF(x0, 0), QPointF(x0, H))
+        if self.legende:
+            self._legende(p)
+        if self.hinweis:
+            f = QFont(self.font())
+            f.setPointSizeF(10)
+            p.setFont(f)
+            p.setPen(QColor(T.GEDAEMPFT))
+            p.drawText(QRectF(20, H - 92, W - 40, 24), Qt.AlignCenter, self.hinweis)
+        if self.drop_aktiv:
+            p.setPen(QPen(QColor(T.AMBER), 2, Qt.DashLine))
+            p.setBrush(T.farbe(T.AMBER, 22))
+            p.drawRoundedRect(QRectF(16, 16, W - 32, H - 32), 10, 10)
+
+    def _marke(self, p, VP, x0, b, H, punkt, text, fw):
+        q = VP @ np.append(punkt, 1.0)
+        if q[3] <= 0:
+            return
+        x, y = x0 + (q[0] / q[3] * .5 + .5) * b, (.5 - q[1] / q[3] * .5) * H
+        if not (x0 < x < x0 + b and 0 < y < H):
+            return
+        f = QFont("Consolas")
+        f.setStyleHint(QFont.Monospace)
+        f.setPointSizeF(9)
+        f.setBold(True)
+        p.setFont(f)
+        br = p.fontMetrics().horizontalAdvance(text) + 14
+        s = 1 if x < x0 + b * 0.62 else -1
+        ex, ey = x + s * 46, y + 34
+        if s > 0:
+            ex = min(ex, x0 + b - br - 12)
+        p.setPen(QPen(QColor(fw), 1.3))
+        p.setBrush(QColor(fw))
+        p.drawEllipse(QPointF(x, y), 2.6, 2.6)
+        p.drawLine(QPointF(x, y), QPointF(ex, ey))
+        r = QRectF(ex if s > 0 else ex - br, ey - 10, br, 20)
+        p.setBrush(T.farbe(T.KARTE, 230))
+        p.drawRoundedRect(r, 4, 4)
+        p.setPen(QColor(fw))
+        p.drawText(r, Qt.AlignCenter, text)
+
+    def _legende(self, p):
+        titel, stufen = self.legende
+        W = self.width()
+        b, x, y = 190, W - 190 - 28, 22
+        p.setPen(Qt.NoPen)
+        p.setBrush(T.farbe(T.FELD, 200))
+        p.drawRoundedRect(QRectF(x - 12, y - 7, b + 24, 56), 6, 6)
+        f = QFont(self.font())
+        f.setPointSizeF(7.5)
+        f.setBold(True)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 1.0)
+        p.setFont(f)
+        p.setPen(QColor(T.GEDAEMPFT))
+        p.drawText(QRectF(x, y, b, 14), Qt.AlignLeft, titel.upper())
+        g = QLinearGradient(x, 0, x + b, 0)
+        for i, (fw, _t) in enumerate(stufen):
+            g.setColorAt(i / (len(stufen) - 1), QColor.fromRgbF(*[float(min(max(c, 0), 1)) for c in fw]))
+        p.setPen(Qt.NoPen)
+        p.setBrush(g)
+        p.drawRoundedRect(QRectF(x, y + 18, b, 7), 3, 3)
+        f.setBold(False)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 0)
+        f.setPointSizeF(8)
+        p.setFont(f)
+        p.setPen(QColor(T.TEXT))
+        al = (Qt.AlignLeft, Qt.AlignHCenter, Qt.AlignRight)
+        txt = [t for _f, t in stufen if t is not None]
+        for t, a in zip(txt, al if len(txt) == 3 else (al[0], al[2])):
+            p.drawText(QRectF(x, y + 28, b, 14), a, t)
+
+    # ------------------------------------------------------------------ Kamera/Maus
+    def blick(self, schluessel, sofort=False):
+        v = np.array(BLICKE[schluessel][1], float)
+        self.nur_uk = schluessel == "kauflaeche"
+        a = self.kam.vektor()
+        v[4] = a[4] + (v[4] - a[4] + 180) % 360 - 180        # kürzester Weg
+        if sofort:
+            self.kam.setzen(v)
+            self.update()
+            return
+        self._von, self._ziel = a, v
+        self._uhr.start()
+        self._kamtimer.start()
+
+    def _kamera_schritt(self):
+        x = min(self._uhr.elapsed() / 420.0, 1.0)
+        e = x * x * (3 - 2 * x)
+        self.kam.setzen(self._von * (1 - e) + self._ziel * e)
+        if x >= 1:
+            self._kamtimer.stop()
+        self.update()
+
+    def mousePressEvent(self, e):
+        self._maus = e.position()
+        self._kamtimer.stop()
+
+    def mouseMoveEvent(self, e):
+        if self._maus is None:
+            return
+        d = e.position() - self._maus
+        self._maus = e.position()
+        schieben = e.buttons() & (Qt.RightButton | Qt.MiddleButton) or e.modifiers() & Qt.ShiftModifier
+        if schieben:
+            _, r, o = self.kam.achsen()
+            k = self.kam.abstand * 2 * np.tan(np.radians(12)) / max(self.height(), 1)
+            self.kam.ziel += (-r * d.x() + o * d.y()) * k
+        elif e.buttons() & Qt.LeftButton:
+            self.kam.gier -= d.x() * 0.35
+            self.kam.nick = float(np.clip(self.kam.nick + d.y() * 0.35, -89, 89))
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        self._maus = None
+
+    def mouseDoubleClickEvent(self, e):
+        self.blick("schraeg")
+
+    def wheelEvent(self, e):
+        self.kam.abstand = float(np.clip(self.kam.abstand * 0.9988 ** e.angleDelta().y(), 60, 1100))
+        self._kamtimer.stop()
+        self.update()
+
+    def keyPressEvent(self, e):
+        s = {Qt.Key_Left: (4, 0), Qt.Key_Right: (-4, 0), Qt.Key_Up: (0, 4), Qt.Key_Down: (0, -4)}.get(e.key())
+        if s:
+            self.kam.gier += s[0]
+            self.kam.nick = float(np.clip(self.kam.nick + s[1], -89, 89))
+            self.update()
+        else:
+            super().keyPressEvent(e)
+
+    # ------------------------------------------------------------------ Drag & Drop
+    def _pfade(self, e):
+        return [u.toLocalFile() for u in e.mimeData().urls() if u.toLocalFile().lower().endswith(".stl")]
+
+    def dragEnterEvent(self, e):
+        if self._pfade(e):
+            e.acceptProposedAction()
+            self.drop_aktiv = True
+            self.update()
+
+    def dragLeaveEvent(self, e):
+        self.drop_aktiv = False
+        self.update()
+
+    def dropEvent(self, e):
+        self.drop_aktiv = False
+        self.update()
+        self.dateien.emit(self._pfade(e))
+
+
+def hohlschattierung(V, F, N):
+    """Dunkelt Fissuren und Zahnzwischenräume eines Scans leicht ab (statt teurer Verdeckung)."""
+    n = len(V)
+    i = np.concatenate([F[:, 0], F[:, 1], F[:, 2]])
+    j = np.concatenate([F[:, 1], F[:, 2], F[:, 0]])
+    zahl = np.maximum(np.bincount(i, minlength=n), 1)
+    d = np.stack([np.bincount(i, V[j, k], minlength=n) for k in range(3)], 1) / zahl[:, None] - V
+    kante = np.bincount(i, np.linalg.norm(V[j] - V[i], axis=1), minlength=n) / zahl
+    h = (d * N).sum(1) / np.maximum(kante, 1e-6)
+    for _ in range(4):
+        h = 0.5 * h + 0.5 * np.bincount(i, h[j], minlength=n) / zahl
+    return np.clip(1.0 - 2.6 * np.clip(h, -0.02, 0.35), 0.35, 1.0).astype(np.float32)

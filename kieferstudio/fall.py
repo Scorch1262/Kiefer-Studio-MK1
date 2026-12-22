@@ -1,0 +1,580 @@
+"""Ein Fall: Scans + Schiene platzieren, Biss finden, Simulation ohne/mit Schiene rechnen."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from . import platzierung as pl
+from .anatomie import Anatomie, verformung
+from .mechanik import Hoehenkarte, Kiefer, Lage, drehmatrix, drehvektor
+from .netz import ausduennen, flaechenpunkte
+
+HAERTE = {"hart": 250.0, "mittel": 90.0, "weich": 30.0}     # N/mm³, Zahn-Schiene-Kontakt
+
+
+class PlatzierungsFehler(Exception):
+    pass
+
+
+@dataclass
+class Meldung:
+    art: str       # "ok", "hinweis", "warnung"
+    text: str
+
+
+@dataclass
+class Vergleich:
+    """Alles, was Anzeige und Auswertung brauchen (Zustand ohne und mit Schiene)."""
+    ohne: object = None
+    mit: object = None
+    knirschen: dict = field(default_factory=dict)   # {(modus, 'ohne'|'mit'): (Wege, Lagen)}
+    hebung_front: float = 0.0
+    hebung_molar: tuple = (0.0, 0.0)
+    schneide: np.ndarray = None                     # Weg des Schneidezahnpunktes
+    winkel: np.ndarray = None                       # Grad um x/y/z
+    beisskraft: float = 0.0
+    erreicht: bool = True
+
+
+class Fall:
+    """Hält alle geladenen Teile. Rechnet ohne Oberfläche – auch für Tests nutzbar."""
+
+    def __init__(self, basis: Anatomie):
+        self.basis = basis
+        self.scan = {"ok": None, "uk": None}
+        self.auto = {"ok": np.eye(4), "uk": np.eye(4)}     # automatische Lage Scan -> Schädel
+        self.fein = {"ok": np.zeros(6), "uk": np.zeros(6), "schiene": np.zeros(6)}
+        self.guete = {"ok": None, "uk": None, "schiene": None}
+        self.schiene = None
+        self.schiene_kiefer = "ok"
+        self.schiene_rel = np.eye(4)                       # Lage der Schiene relativ zum Kiefer
+        self.anat = basis
+        self.meldungen = []
+        self.sockel_weg = True
+        self.biss_quelle = "Modell"
+        self.versatz = {"ok": None, "uk": None}
+        self._punkte = {}
+
+    # ------------------------------------------------------------------ Scans platzieren
+    def setze_scan(self, kiefer, netz):
+        self.scan[kiefer] = netz
+        self.fein[kiefer][:] = 0
+        self._punkte.pop(kiefer, None)
+        self.guete[kiefer] = None
+
+    def tauschen(self):
+        """Ober- und Unterkiefer-Datei vertauschen."""
+        self.scan["ok"], self.scan["uk"] = self.scan["uk"], self.scan["ok"]
+        self._punkte = {{"ok": "uk", "uk": "ok"}[k]: v for k, v in self._punkte.items()}
+        for k in ("ok", "uk"):
+            self.fein[k][:] = 0
+
+    def _p(self, k):
+        if k not in self._punkte:
+            self._punkte[k] = pl.netz_punkte(self.scan[k])
+        return self._punkte[k]
+
+    def scans_platzieren(self, melden=lambda x: None, _zweiter=False):
+        """Bestimmt Schädelgröße, Lage beider Scans und den Biss."""
+        self.meldungen = []
+        da = [k for k in ("ok", "uk") if self.scan[k] is not None]
+        if not da:
+            self.anat = self.basis
+            self.biss_quelle = "Modell"
+            self.auto = {"ok": np.eye(4), "uk": np.eye(4)}
+            return
+        roh, vorl = {}, {}
+        for i, k in enumerate(da):
+            P, N = self._p(k)
+            vorl[k] = self.basis.vorlage(k)[:2]
+            a, b = 0.6 * i / len(da), 0.6 * (i + 1) / len(da)
+            roh[k] = pl.grob_einpassen(P, N, *vorl[k], melden=melden, von=a, bis=b)
+            if roh[k].fehler > 9:
+                raise PlatzierungsFehler(
+                    f"Im {NAME[k]}-Scan wurde kein Zahnbogen erkannt. Bitte prüfen, ob die richtige Datei "
+                    "geladen ist (ganzer Kiefer, Einheit mm).")
+        s = float(np.exp(np.mean([np.log(roh[k].s) for k in da])))
+        g = float(np.clip(1 / s, 0.90, 1.20))
+        fein = {}
+        for k in da:
+            P, N = self._p(k)
+            r = roh[k]
+            c = P.mean(0)
+            t = g * (r.s * r.R @ c + r.t) - r.R @ c
+            fein[k] = pl.fein_einpassen(P, N, vorl[k][0] * g, vorl[k][1], pl.Passung(r.R, t, 1.0, 0.0))
+            self.auto[k] = fein[k].matrix()
+        melden(0.7)
+        self.biss_quelle = "Modell"
+        if len(da) == 2:
+            if self._schon_im_biss(g):
+                self.auto["uk"] = self.auto["ok"].copy()
+                self.biss_quelle = "Scan-Dateien"
+                self.meldungen.append(Meldung("ok", "Biss aus den Scan-Dateien übernommen (beide liegen schon "
+                                                    "richtig zueinander)."))
+            else:
+                self.auto["uk"] = self._biss_suchen(self._flaeche("ok", g), self._flaeche("uk", g), "uk")
+                self.biss_quelle = "berechnet"
+                self.meldungen.append(Meldung("hinweis", "Die Dateien enthalten keinen gemeinsamen Biss. "
+                                                         "Die Zahnreihen wurden auf bestmögliche Verzahnung gesetzt. "
+                                                         "Genauer wird es mit Scans, die im Schlussbiss "
+                                                         "exportiert sind."))
+        elif len(da) == 1:
+            k = da[0]
+            # Gegenkiefer kommt aus dem Modell: den Scan auf die Modellzähne beißen lassen
+            if k == "uk":
+                self.auto["uk"] = self._biss_suchen(self._modell("ok", g), self._flaeche("uk", g), "uk")
+            else:
+                self.auto["ok"] = self._biss_suchen(self._flaeche("ok", g), self._modell("uk", g), "ok")
+            self.biss_quelle = "Gegenkiefer aus Modell"
+            self.meldungen.append(Meldung("hinweis", f"Nur der {NAME[k]} ist geladen – als Gegenkiefer dienen die "
+                                                     "Zähne des Modellschädels."))
+        melden(0.85)
+        self._knochen_anpassen(g)
+        for k in da:
+            self.guete[k] = self._scan_guete(k)
+        falsch = self._verwechslung(da, roh)
+        if len(falsch) == 2 and not _zweiter:
+            # beide Dateien passen besser auf den jeweils anderen Kiefer
+            self.tauschen()
+            self.scans_platzieren(melden, True)
+            self.meldungen.append(Meldung("hinweis", "Ober- und Unterkiefer waren vertauscht und wurden automatisch "
+                                                     "richtig zugeordnet."))
+            return
+        for k in falsch:
+            a = "uk" if k == "ok" else "ok"
+            self.meldungen.append(Meldung("warnung", f"Die Datei im Feld {NAME[k]} sieht eher nach einem {NAME[a]} "
+                                                     "aus. Falls vertauscht: „Ober/Unter tauschen“."))
+        melden(1.0)
+
+    def _verwechslung(self, da, roh):
+        """Vertauschte Dateien erkennen: passt der Scan besser auf den Gegenkiefer?"""
+        falsch = []
+        for k in da:
+            a = "uk" if k == "ok" else "ok"
+            if pl.art_aus_name(self.scan[k].name) == k:
+                continue                        # Dateiname ist eindeutig
+            P, N = self._p(k)
+            zP, zN, _ = self.basis.vorlage(a)
+            r = pl.grob_einpassen(P, N, zP, zN)
+            if r.fehler < 0.93 * roh[k].fehler:
+                falsch.append(k)
+        return falsch
+
+    def _flaeche(self, k, g=None):
+        m = self.scan[k].bewegt(self.matrix(k))
+        return [(m.V, m.F)]
+
+    def _modell(self, k, g):
+        return [(V * np.float32(g), F) for V, F in self.basis.zahnreihe(k)]
+
+    def _karten(self, ok, uk, zelle=0.25):
+        Rb = self.basis.Rb
+        PU = np.vstack([V[::7] for V, _ in uk]) @ Rb.T
+        PO = np.vstack([V[::7] for V, _ in ok]) @ Rb.T
+        lo = np.maximum(PU[:, :2].min(0), PO[:, :2].min(0)) - 8
+        hi = np.minimum(PU[:, :2].max(0), PO[:, :2].max(0)) + 8
+        gr = (lo, hi)
+        return (Hoehenkarte.aus_flaechen(ok, Rb, False, gr, zelle),
+                Hoehenkarte.aus_flaechen(uk, Rb, True, gr, zelle))
+
+    def _schon_im_biss(self, g):
+        """Liegen beide Scans in den Dateien bereits im Schlussbiss zueinander?"""
+        D = np.linalg.inv(self.auto["ok"]) @ self.auto["uk"]
+        w = np.degrees(np.arccos(np.clip((np.trace(D[:3, :3]) - 1) / 2, -1, 1)))
+        c = self._p("uk")[0].mean(0)
+        if w > 16 or np.linalg.norm(D[:3, :3] @ c + D[:3, 3] - c) > 10:
+            return False
+        uk = self.scan["uk"].bewegt(self.auto["ok"])
+        ho, hu = self._karten(self._flaeche("ok"), [(uk.V, uk.F)], 0.4)
+        beide = ho.gueltig() & hu.gueltig()
+        if beide.sum() * 0.16 < 120:
+            return False
+        luft = np.sort((ho.H - hu.H)[beide])
+        eng = luft[int(0.01 * len(luft))]
+        return -1.2 < eng < 2.0
+
+    def _biss_suchen(self, ok, uk, beweglich):
+        """Drückt die Zahnreihen aus mehreren Startlagen zusammen und nimmt die beste Verzahnung."""
+        Rb = self.basis.Rb
+        ho, hu = self._karten(ok, uk)
+        P, _ = hu.punkte(4)
+        mitte = P.mean(0) @ Rb
+        k = Kiefer(Rb, np.array([mitte, mitte]), mitte, [])
+        k.setze_kontakt(ho, hu, haerte=40.0, schritt=3)
+        if len(k.P) < 50:
+            return self.auto[beweglich]
+        kand = []
+        for dx in (-1.5, 0.0, 1.5):
+            for dy in (-3.5, -1.75, 0.0, 1.75, 3.5):
+                # von unten kommend zusammendrücken
+                start = Lage(Rb.T @ np.array([dx, dy, 0.0]))
+                b = k.P @ Rb.T + np.array([dx, dy, 0.0])
+                h, _, _, da = ho.abtasten(b[:, 0], b[:, 1])
+                if da.sum() < 50:
+                    continue
+                start.t = start.t + Rb[2] * float(np.min((h - b[:, 2])[da]) - 0.02)
+                lage, _, _ = k.loesen(None, start, frei=True, kraft_frei=(mitte, Rb[2] * 80.0), max_it=80)
+                b = lage.anwenden(k.P, mitte) @ Rb.T
+                h, _, _, da = ho.abtasten(b[:, 0], b[:, 1])
+                if da.sum() < 50:
+                    continue
+                luft = np.clip((h - b[:, 2])[da], 0, 2.5)
+                kipp = np.degrees(np.linalg.norm(lage.w))
+                weg = np.linalg.norm(Rb @ lage.t)
+                kand.append((luft.mean() + 0.012 * kipp ** 1.5 + 0.02 * weg + 40 / da.sum(), lage))
+        if not kand:
+            return self.auto[beweglich]
+        lage = min(kand, key=lambda x: x[0])[1]
+        M = lage.matrix(mitte)
+        if beweglich == "uk":
+            return M @ self.auto["uk"]
+        return np.linalg.inv(M) @ self.auto["ok"]
+
+    def _knochen_anpassen(self, g):
+        versatz = {"ok": None, "uk": None}
+        for k in ("ok", "uk"):
+            if self.scan[k] is None:
+                continue
+            P, N = self._p(k)
+            M = self.matrix(k)
+            X, XN = P @ M[:3, :3].T + M[:3, 3], N @ M[:3, :3].T
+            baum = cKDTree(np.hstack([X, XN * 5]))
+            zP, zN, zZ = self.basis.vorlage(k)
+            zen, ver = [], []
+            for z in np.unique(zZ[zZ > 0]):
+                p, n = zP[zZ == z] * g, zN[zZ == z]
+                u = np.zeros(3)
+                for _ in range(8):
+                    d, i = baum.query(np.hstack([p + u, n * 5]))
+                    gut = d <= np.median(d)
+                    du = (X[i[gut]] - p[gut] - u).mean(0)
+                    u += du
+                    if np.linalg.norm(u) > 7:
+                        u *= 7 / np.linalg.norm(u)
+                    if np.linalg.norm(du) < 0.02:
+                        break
+                if np.median(d) < 4:
+                    zen.append(p.mean(0))
+                    ver.append(u)
+            if zen:
+                versatz[k] = (np.array(zen), np.array(ver))
+        self.versatz = versatz
+        self.anat = self.basis.angepasst(g, versatz["ok"], versatz["uk"])
+        # Modell-Zahnfleisch unter dem Scan verschwinden lassen, weiter weg bleibt es stehen
+        for k in ("ok", "uk"):
+            if versatz[k] is None:
+                continue
+            M = self.matrix(k)
+            baum = cKDTree(self._p(k)[0] @ M[:3, :3].T + M[:3, 3])
+            for t in self.anat.gruppe("gum_" + k):
+                d, _ = baum.query(t.V)
+                x = np.clip((2.8 - d) / 1.2, 0, 1) - 0.5 * np.clip((d - 2.8) / 2.0, 0, 1)
+                t.V = t.V - t.N * (1.0 * x)[:, None].astype(np.float32)
+
+    def ohne_sockel(self, k, V, F):
+        """Dreiecke des Zahnbogens (ohne Gipssockel/Modellboden); der Gaumen bleibt erhalten."""
+        zP, _, _ = self.basis.vorlage(k)
+        zP = zP * self.anat.skala
+        if self.versatz.get(k) is not None:
+            zP = zP + verformung(zP, *self.versatz[k])
+        Rb = self.basis.Rb
+        c = V[F].mean(1)
+        weit = np.linalg.norm(V[F[:, 0]] - V[F[:, 1]], axis=1) > 4.0       # lange Sockelflächen
+        d, _ = cKDTree(zP[::2]).query(c, workers=-1)
+        gut = (d < 5.0) & ~(weit & (d > 2.5))
+        if k == "ok":
+            from scipy.spatial import Delaunay
+            huelle = Delaunay((zP[::7] @ Rb.T)[:, :2])
+            B = c @ Rb.T
+            tief = (zP @ Rb[2]).min()
+            gut |= (huelle.find_simplex(B[:, :2]) >= 0) & (B[:, 2] < tief + 30) & (d < 26) & ~weit
+        return F[gut] if gut.sum() > 0.15 * len(F) else F
+
+    def zahnfleisch(self, k, V, F, N):
+        """Schätzt je Scan-Eckpunkt den Zahnfleischanteil (0..1) aus der angepassten Vorlage."""
+        zP, zN, zZ = self.basis.vorlage(k)
+        zP = zP * self.anat.skala
+        if self.versatz.get(k) is not None:
+            zP = zP + verformung(zP, *self.versatz[k])
+        d, i = cKDTree(np.hstack([zP, zN * 1.5])).query(np.hstack([V, N * 1.5]), k=4, workers=-1)
+        g = (zZ[i] == 0).mean(1)
+        vz = 1 if k == "ok" else -1
+        rand = (zP @ self.basis.Rb[2] * vz)[zZ > 0].max()
+        h = V @ self.basis.Rb[2] * vz
+        g = np.where((d[:, 0] > 4.5) | (h > rand + 1.0), 1.0, g)
+        a = np.concatenate([F[:, 0], F[:, 1], F[:, 2]])
+        b = np.concatenate([F[:, 1], F[:, 2], F[:, 0]])
+        n = np.maximum(np.bincount(a, minlength=len(V)), 1)
+        for _ in range(14):
+            g = 0.3 * g + 0.7 * np.bincount(a, g[b], minlength=len(V)) / n
+        x = np.clip((g - 0.35) / 0.3, 0, 1)
+        return x * x * (3 - 2 * x)
+
+    def _scan_guete(self, k):
+        """Mittlerer Abstand der Modell-Zahnkronen zum Scan (mm) – grobes Maß."""
+        P, N = self._p(k)
+        M = self.matrix(k)
+        X = P @ M[:3, :3].T + M[:3, 3]
+        zP, _, zZ = self.basis.vorlage(k)
+        d, _ = cKDTree(X).query(zP[zZ > 0] * self.anat.skala)
+        return float(np.median(d))
+
+    # ------------------------------------------------------------------ Lagen
+    def matrix(self, k):
+        """Lage inkl. Feinjustierung. k: 'ok', 'uk' oder 'schiene'."""
+        if k == "schiene":
+            # Die Schiene hängt am Kiefer: verschiebt man den Scan, geht sie mit
+            j = self.schiene_kiefer
+            M = (self.matrix(j) if self.scan[j] is not None else np.eye(4)) @ self.schiene_rel
+        else:
+            M = self.auto[k]
+        f = self.fein[k]
+        if not np.any(f):
+            return M
+        if k == "schiene":
+            c = self.schiene.V.mean(0)
+        else:
+            c = self.scan[k].V.mean(0)
+        c = M[:3, :3] @ c + M[:3, 3]
+        Rb = self.basis.Rb
+        R = Rb.T @ drehmatrix(np.radians(f[3:])) @ Rb
+        F = np.eye(4)
+        F[:3, :3] = R
+        F[:3, 3] = c - R @ c + Rb.T @ f[:3]
+        return F @ M
+
+    def zahnflaechen(self, k):
+        """Zahnreihe in Schädelkoordinaten: der Scan oder ersatzweise die Modellzähne."""
+        if self.scan[k] is not None:
+            return self._flaeche(k)
+        return self.anat.zahnreihe(k)
+
+    # ------------------------------------------------------------------ Schiene
+    def setze_schiene(self, netz, kiefer=None):
+        self.schiene = netz
+        self.fein["schiene"][:] = 0
+        self.guete["schiene"] = None
+        if kiefer:
+            self.schiene_kiefer = kiefer
+
+    def _kronen(self, k, tief=6.5):
+        """Punkte der Zahnkronen (Kaufläche bis ~6,5 mm Richtung Zahnfleisch)."""
+        Rb = self.basis.Rb
+        fl = self.zahnflaechen(k)
+        P, N = [], []
+        for V, F in fl:
+            p, n = flaechenpunkte(V, F, 0.7)
+            p, n = ausduennen(p, n, 0.6)
+            P.append(p)
+            N.append(n)
+        P, N = np.vstack(P), np.vstack(N)
+        vz = 1 if k == "ok" else -1
+        # Kaufläche folgt der Spee-Kurve: Höhe örtlich (entlang y und x) bestimmen
+        B = P @ Rb.T
+        h = B[:, 2] * vz
+        zelle = np.stack([np.floor(B[:, 0] / 7), np.floor(B[:, 1] / 7)], 1).astype(int)
+        zelle -= zelle.min(0)
+        key = zelle[:, 0] * 1000 + zelle[:, 1]
+        _, inv = np.unique(key, return_inverse=True)
+        inv = inv.ravel()
+        mn = np.full(inv.max() + 1, 1e9)
+        np.minimum.at(mn, inv, h)
+        grund = np.sort(mn)[: max(3, int(0.5 * len(mn)))].mean()
+        m = (h < mn[inv] + tief) & (h < grund + 11)
+        return P[m], N[m]
+
+    def _abdeckung(self, M, kP, kN):
+        """Wie gut liegt die Schiene (Lage M) innen an den Zahnkronen an?"""
+        P, N = self._sp
+        X, XN = P @ M[:3, :3].T + M[:3, 3], N @ M[:3, :3].T
+        d, _ = cKDTree(np.hstack([X, XN * 1.5])).query(np.hstack([kP, -kN * 1.5]))
+        nah = d < 1.2
+        return float(nah.mean()), float(np.median(d[nah])) if nah.any() else 9.0
+
+    def schiene_platzieren(self, melden=lambda x: None):
+        if self.schiene is None:
+            return
+        k = self.schiene_kiefer
+        self.meldungen = [m for m in self.meldungen if not m.text.startswith("Schiene")]
+        self._sp = pl.netz_punkte(self.schiene, 0.6)
+        kP, kN = self._kronen(k)
+        melden(0.1)
+        J = self.matrix(k) if self.scan[k] is not None else np.eye(4)
+        if self.scan[k] is not None:
+            anteil, abst = self._abdeckung(J, kP, kN)
+            if anteil > 0.35 and abst < 0.75:
+                # gleiches Koordinatensystem; höchstens eine winzige Restabweichung ausgleichen
+                M = self._schiene_fein(J, kP, kN, nur_wenn_besser=True)
+                self.schiene_rel = np.linalg.inv(J) @ M
+                self.guete["schiene"] = self._abdeckung(M, kP, kN)
+                self.meldungen.append(Meldung("ok", "Schiene liegt im selben Koordinatensystem wie der Scan."))
+                melden(1.0)
+                return
+        P, N = pl.netz_punkte(self.schiene, 0.9)
+        r = pl.grob_einpassen(P, N, kP, -kN, skala=False, melden=melden, von=0.1, bis=0.85,
+                              a_ziel=0.65, a_scan=0.35)
+        M = self._schiene_fein(r.matrix(), kP, kN)
+        anteil, abst = self._abdeckung(M, kP, kN)
+        self.schiene_rel = np.linalg.inv(J) @ M
+        self.guete["schiene"] = (anteil, abst)
+        if anteil < 0.3 or abst > 0.7:
+            anderer = "uk" if k == "ok" else "ok"
+            self.meldungen.append(Meldung("warnung", f"Schiene passt nicht gut auf den {NAME[k]}. Bitte prüfen, ob sie "
+                                                     f"zum {NAME[anderer]} gehört, oder von Hand nachstellen."))
+        else:
+            self.meldungen.append(Meldung("ok", f"Schiene automatisch auf den {NAME[k]} gesetzt."))
+        melden(1.0)
+
+    def _schiene_fein(self, M, kP, kN, nur_wenn_besser=False):
+        """Punkt-zu-Ebene-Anpassung der Schieneninnenseite an die Zahnkronen."""
+        P, N = self._sp
+        M0 = M.copy()
+        i = np.random.default_rng(7).choice(len(kP), min(5000, len(kP)), replace=False)
+        A, AN = kP[i], kN[i]
+        for lam, grenze in ((5, 0.6), (3, 0.6), (2, 0.55), (1.5, 0.55)):
+            baum = cKDTree(np.hstack([P, N * lam]))
+            for _ in range(12):
+                R, t = M[:3, :3], M[:3, 3]
+                Y = (A - t) @ R
+                d, j = baum.query(np.hstack([Y, -AN @ R * lam]))
+                gut = d <= np.quantile(d, grenze)
+                X = P[j[gut]] @ R.T + t
+                n = AN[gut]
+                r = ((A[gut] - X) * n).sum(1)
+                r = r - np.clip(np.median(r), -0.15, 0.15)       # Spalt der Schiene zulassen
+                c = X.mean(0)
+                J = np.hstack([n, np.cross(X - c, n)])
+                x = np.linalg.solve(J.T @ J + 1e-6 * np.eye(6) * len(J), J.T @ r)
+                L = Lage.aus(x).matrix(c)
+                M = L @ M
+                if np.abs(x).max() < 1e-4:
+                    break
+        if nur_wenn_besser:
+            a0, d0 = self._abdeckung(M0, kP, kN)
+            a1, d1 = self._abdeckung(M, kP, kN)
+            weg = np.linalg.norm((M @ np.linalg.inv(M0))[:3, :3] @ kP.mean(0)
+                                 + (M @ np.linalg.inv(M0))[:3, 3] - kP.mean(0))
+            if weg > 0.6 or a1 < a0 + 0.02:
+                return M0
+        return M
+
+    # ------------------------------------------------------------------ Simulation
+    def modell(self):
+        """Mechanisches Modell mit den aktuellen Zahnreihen (ohne Kontaktkarten)."""
+        k = self.anat.kiefer()
+        if self.scan["uk"] is not None:
+            k.inzisal = self._inzisal()
+            k._opt()
+        return k
+
+    def _inzisal(self):
+        Rb = self.basis.Rb
+        P, _ = self._kronen("uk", 5)
+        B = P @ Rb.T
+        mx = np.median(B[:, 0])
+        m = np.abs(B[:, 0] - mx) < 5
+        y = np.quantile(B[m, 1], 0.98)
+        v = m & (B[:, 1] > y - 7)
+        i = np.nonzero(v)[0][np.argmax(B[v, 2])]
+        return P[i]
+
+    def karten(self):
+        """Höhenkarten: Zahnreihen allein und mit Schiene. {'ohne': (OK, UK), 'mit': (OK, UK)}"""
+        ok, uk = self.zahnflaechen("ok"), self.zahnflaechen("uk")
+        Rb = self.basis.Rb
+        P = np.vstack([V[::5] for V, _ in ok + uk]) @ Rb.T
+        alles = [ok, uk]
+        if self.schiene is not None:
+            s = self.schiene.bewegt(self.matrix("schiene"))
+            sf = [(s.V, s.F)]
+            P = np.vstack([P, s.V[::5] @ Rb.T])
+        # Kartenbereich auf die Zahnbögen begrenzen (Modellsockel sind oft viel größer)
+        Z = np.vstack([V for t in self.anat.gruppe("zahn_ok", "zahn_uk") for V in [t.V]]) @ Rb.T
+        gr = (np.maximum(P[:, :2].min(0), Z[:, :2].min(0) - 12), np.minimum(P[:, :2].max(0), Z[:, :2].max(0) + 12))
+        kart = {"ohne": (Hoehenkarte.aus_flaechen(ok, Rb, False, gr), Hoehenkarte.aus_flaechen(uk, Rb, True, gr))}
+        if self.schiene is not None:
+            o, u = kart["ohne"]
+            if self.schiene_kiefer == "ok":
+                kart["mit"] = (Hoehenkarte.aus_flaechen(alles[0] + sf, Rb, False, gr), u)
+            else:
+                kart["mit"] = (o, Hoehenkarte.aus_flaechen(alles[1] + sf, Rb, True, gr))
+        return kart
+
+    def simulieren(self, beisskraft=250.0, gleiche_kraft=True, material="hart", entspannung=0.0,
+                   mit_knirschen=True, melden=lambda x: None, karten=None):
+        """Rechnet Schlussbiss und Knirschbewegungen ohne und (falls geladen) mit Schiene."""
+        kart = karten or self.karten()
+        melden(0.15)
+        k = self.modell()
+        self.k = k
+        v = Vergleich(beisskraft=beisskraft)
+        k.setze_kontakt(*kart["ohne"])
+        v.ohne = k.pressen(beisskraft)
+        v.erreicht = v.ohne.bisskraft > 0.97 * beisskraft
+        melden(0.3)
+        k.kontakt_ohne = (k.karte, k.P, k.A, k.K)
+        if mit_knirschen:
+            self._knirschen(k, v, "ohne")
+        melden(0.6)
+        if "mit" in kart:
+            hart = HAERTE[material]
+            k.setze_kontakt(*kart["mit"], haerte=hart)
+            k.kontakt_mit = (k.karte, k.P, k.A, k.K)
+            offen = self._offen(k)
+            akt = v.ohne.aktivierung * (1 - entspannung)
+            lage, it, rest = k.loesen(np.where(k.schliesser, 0.15, 0.0), offen, max_it=200)
+            if gleiche_kraft:
+                v.mit = k.pressen(beisskraft * (1 - entspannung), lage, akt0=v.ohne.aktivierung)
+            else:
+                lage, it, rest = k.loesen(akt, lage)
+                v.mit = k.auswerten(lage, akt, it, rest)
+            if mit_knirschen:
+                self._knirschen(k, v, "mit")
+            self._vergleichen(k, v)
+        melden(1.0)
+        return v
+
+    def _offen(self, k):
+        """Kleinste Öffnung, bei der Schiene und Gegenzähne sich nicht berühren."""
+        for mm in np.arange(0.0, 30.0, 0.5):
+            q = k.oeffnung(mm)
+            X = q.anwenden(k.P, k.zentrum) @ k.Rb.T
+            h, _, _, da = k.karte.abtasten(X[:, 0], X[:, 1])
+            if not da.any() or (h - X[:, 2])[da].min() > 0.05:
+                return q
+        return k.oeffnung(30.0)
+
+    def _knirschen(self, k, v, zustand):
+        """Kiefer unter leichtem Druck seitlich bzw. nach vorn schieben (geführte Bewegung)."""
+        e = getattr(v, zustand)
+        akt = e.aktivierung * min(1.0, 120.0 / max(e.bisskraft, 1.0))
+        X = np.array([1.0, 0, 0])
+        Y = np.array([0, 1.0, 0])
+        for modus, richtung, weite in (("rechts", X, 4.0), ("links", -X, 4.0), ("vor", Y, 4.0)):
+            lagen, wege = [], np.linspace(0, weite, 11)
+            lage = k.loesen(akt, e.lage)[0]
+            basis = richtung @ (lage.anwenden(k.inzisal, k.zentrum) - k.inzisal)
+            for w in wege:
+                ziel = [(richtung, float(basis + w), 60.0)]
+                lage, _, _ = k.loesen(akt, lage, ziel=ziel, max_it=40)
+                lagen.append(lage.vektor())
+            v.knirschen[(modus, zustand)] = (wege, np.array(lagen))
+
+    def _vergleichen(self, k, v):
+        a, b = v.ohne.lage, v.mit.lage
+        Rb = k.Rb
+        d = Rb @ (b.anwenden(k.inzisal, k.zentrum) - a.anwenden(k.inzisal, k.zentrum))
+        v.schneide = d
+        v.hebung_front = float(-d[2])
+        mol = []
+        Z = {t.name: t for t in self.anat.gruppe("zahn_uk")}
+        for z in ("z46", "z36"):
+            m = Z[z].V.mean(0)
+            mol.append(float(-(Rb @ (b.anwenden(m, k.zentrum) - a.anwenden(m, k.zentrum)))[2]))
+        v.hebung_molar = tuple(mol)
+        v.winkel = np.degrees(drehvektor(drehmatrix(b.w) @ drehmatrix(a.w).T))
+
+
+NAME = {"ok": "Oberkiefer", "uk": "Unterkiefer"}
