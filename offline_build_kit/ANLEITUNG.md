@@ -1,4 +1,4 @@
-# Offline-Build-Kit 1.0.0 – Kiefer-Studio-MK1
+# Offline-Build-Kit 1.0.1 – Kiefer-Studio-MK1
 
 Baut `Kiefer-Studio-MK1.exe` auf einem Windows-10-PC **ohne Internet**. Der Mac lädt vorher alles Nötige herunter.
 
@@ -16,6 +16,9 @@ Das lädt die Windows-Pakete für Python 3.11, 3.12 und 3.13, prüft sie und pac
 ```
 bash 1_mac_pakete_herunterladen.sh 3.11
 ```
+
+Welches Python auf dem Mac läuft (auch Anaconda), ist egal, ab Version 3.8 reicht jedes. Ein zweiter Lauf lädt nur nach,
+was fehlt oder beschädigt ist.
 
 ## Kopieren
 

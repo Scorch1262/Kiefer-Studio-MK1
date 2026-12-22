@@ -1,4 +1,4 @@
-# Kiefer-Studio-MK1 · v1.1.0
+# Kiefer-Studio-MK1 · v1.1.1
 
 Lokales Windows-Programm (eine einzelne exe, keine Web-App), das 3D-Scans von Ober- und Unterkiefer
 automatisch in einen menschlichen Schädel setzt, eine Knirschschiene einfügt und sichtbar macht, wie

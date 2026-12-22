@@ -81,6 +81,36 @@ class KitTest(unittest.TestCase):
                     self.assertIn(paket.strip(), pakete.liste(v), v)
 
 
+    def test_abhaengigkeiten_fuer_windows(self):
+        """Die Prüfung muss für Windows gelten, auch wenn Schritt 1 auf einem Mac mit altem Python läuft."""
+        import zipfile
+        from unittest import mock
+        sys.path.insert(0, os.path.join(WURZEL, "offline_build_kit", "skripte"))
+        import herunterladen
+        import pakete
+        braucht = {"pyinstaller": ["altgraph", "importlib-metadata>=4.6; python_version < '3.10'",
+                                   "macholib>=1.8; sys_platform == 'darwin'", "packaging>=22.0",
+                                   "pefile>=2022.5.30; sys_platform == 'win32'", "pytest; extra == 'test'"]}
+        markers = sys.modules[herunterladen.markierungsmodul()]
+        echt = markers.default_environment()
+        mac = dict(echt, sys_platform="darwin", platform_system="Darwin", os_name="posix", python_version="3.9",
+                   python_full_version="3.9.18", platform_machine="arm64")
+        with tempfile.TemporaryDirectory() as o, mock.patch.object(markers, "default_environment", lambda: dict(mac)):
+            for paket in pakete.liste("3.11"):
+                name, nr = paket.split("==")
+                marke = "py3-none-any" if paket in pakete.GEMEINSAM else "cp311-cp311-win_amd64"
+                n = name.replace("-", "_")
+                with zipfile.ZipFile(os.path.join(o, f"{n}-{nr}-{marke}.whl"), "w") as z:
+                    z.writestr(f"{n}-{nr}.dist-info/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {nr}\n"
+                               + "".join(f"Requires-Dist: {b}\n" for b in braucht.get(name, [])))
+            self.assertEqual(herunterladen.fehlende(o, "3.11"), [])
+            self.assertIn("numpy==2.5.3 fehlt", herunterladen.fehlende(o, "3.12"))
+            os.remove(os.path.join(o, "pefile-2024.8.26-py3-none-any.whl"))
+            p = herunterladen.fehlende(o, "3.11")
+            self.assertEqual(len(p), 2, p)
+            self.assertTrue(any("braucht pefile" in x for x in p), p)
+
+
 class MechanikTest(unittest.TestCase):
     def test_drehung(self):
         w = np.array([0.3, -0.7, 0.2])

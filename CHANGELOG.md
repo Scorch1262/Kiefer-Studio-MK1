@@ -1,5 +1,10 @@
 # Änderungen
 
+## 1.1.1
+- Offline-Build-Kit 1.0.1: Schritt 1 brach auf dem Mac nach dem Laden ab („importlib-metadata“ bzw. „macholib“ fehlt).
+  Die Abhängigkeiten werden jetzt für Windows geprüft, unabhängig vom Python auf dem Mac
+- Schritt 1 lädt bei einem erneuten Lauf nur noch, was fehlt oder beschädigt ist
+
 ## 1.1.0
 - Neue Ansicht „Überlastung“: hebt Kiefergelenke und Kaumuskeln hervor, die beim lockeren Zubeißen mehr tragen als bei
   einem gleichmäßigen Biss; beide Seiten zugleich, ohne/mit Schiene, Kraft und Schwelle einstellbar
