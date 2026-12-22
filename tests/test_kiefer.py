@@ -1,4 +1,5 @@
 """Tests ohne Oberfläche: python -m unittest discover -s tests -v"""
+import json
 import os
 import sys
 import tempfile
@@ -8,7 +9,7 @@ import numpy as np
 
 WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, WURZEL)
-from kieferstudio import netz, platzierung as pl                   # noqa: E402
+from kieferstudio import bogen, netz, platzierung as pl            # noqa: E402
 from kieferstudio.anatomie import Anatomie                          # noqa: E402
 from kieferstudio.fall import Fall                                   # noqa: E402
 from kieferstudio.mechanik import Lage, drehmatrix, drehvektor       # noqa: E402
@@ -211,6 +212,70 @@ class FallTest(unittest.TestCase):
         f.fein["ok"][:] = [0, 2.0, 0, 0, 0, 0]
         b = f.schiene.bewegt(f.matrix("schiene")).V.mean(0)
         self.assertAlmostEqual(np.linalg.norm(b - a), 2.0, places=2)
+
+
+class GipsTest(unittest.TestCase):
+    """Zwei einzeln gescannte Gipsmodelle mit Sockel, jedes in eigener Lage. Der wahre Biss ist bekannt."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.f = f = Fall(Anatomie.laden())
+        with open(os.path.join(WURZEL, "tests", "gips_lage.json")) as d:
+            cls.L = {k: np.array(M) for k, M in json.load(d).items()}
+        f.setze_scan("ok", lade("Beispiel_Gips_Oberkiefer"))
+        f.setze_scan("uk", lade("Beispiel_Gips_Unterkiefer"))
+        f.scans_platzieren()
+
+    def abweichung(self):
+        """Mittlerer Abstand der Unterkieferzähne von ihrer wahren Lage zum Oberkiefer (mm)."""
+        O = self.f.matrix("ok") @ self.L["ok"]
+        U = self.f.matrix("uk") @ self.L["uk"]
+        P = self.f.zahnbogen("uk").bewegt(np.linalg.inv(self.L["uk"])).V
+        return float(np.linalg.norm(P @ (U - O)[:3, :3].T + (U - O)[:3, 3], axis=1).mean())
+
+    def test_1_biss(self):
+        self.assertEqual(self.f.biss_quelle, "berechnet")
+        self.assertLess(self.abweichung(), 0.5)
+        self.assertLess(abs(self.f.biss_guete.mitte), 1.0)
+
+    def test_2_schaedelgroesse_ohne_sockel(self):
+        """Der Sockel darf Größe und Neigung nicht verfälschen."""
+        self.assertTrue(0.95 < self.f.anat.skala < 1.08, self.f.anat.skala)
+        R = (self.f.matrix("ok") @ self.L["ok"])[:3, :3]
+        self.assertLess(np.degrees(np.arccos((np.trace(R) - 1) / 2)), 3.0)
+
+    def test_3_sockel_weg(self):
+        for k, hoch in (("ok", 26), ("uk", 18)):
+            ganz, rest = self.f.scan[k], self.f.zahnbogen(k)
+            self.assertGreater(np.ptp(ganz.bewegt(self.f.matrix(k)).V @ self.f.basis.Rb[2]), 33)
+            self.assertLess(np.ptp(rest.bewegt(self.f.matrix(k)).V @ self.f.basis.Rb[2]), hoch)
+            # alle Kronen sind noch da: jeder Kronenpunkt des Scans liegt auch auf dem Rest
+            b, M = self.f._bogen[k]
+            P, _ = netz.flaechenpunkte(ganz.V, ganz.F, 1.0)
+            B = (P @ M[:3, :3].T + M[:3, 3]) @ self.f.basis.Rb.T
+            Q, _ = netz.flaechenpunkte(rest.V, rest.F, 0.6)
+            d, _ = pl.cKDTree(Q).query(P[b.ist_krone(B)])
+            self.assertLess(np.quantile(d, 0.995), 1.0)
+
+    def test_4_vorschlaege_und_einrasten(self):
+        f, M = self.f, self.f.auto["uk"].copy()
+        self.assertGreater(len(f.biss_liste), 1)
+        f.biss_vorschlag()
+        self.assertGreater(np.abs(f.auto["uk"] - M).max(), 0.01)
+        f.biss_vorschlag(0)
+        np.testing.assert_allclose(f.auto["uk"], M, atol=1e-6)
+        f.fein["uk"][:] = [0.3, 0.4, -0.5, 0, 0, 0]
+        f.biss_einrasten()
+        self.assertFalse(np.any(f.fein["uk"]))
+        self.assertLess(self.abweichung(), 0.5)
+
+    def test_5_schnitt_ohne_luecken(self):
+        """Zuschneiden trennt genau an der Fläche und behält die Dreiecksrichtung."""
+        V = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0.0]])
+        W, F = bogen.zuschneiden(V, np.array([[0, 1, 2], [0, 2, 3]]), lambda X: X[:, 0] + X[:, 1] - 3)
+        n = np.cross(W[F[:, 1]] - W[F[:, 0]], W[F[:, 2]] - W[F[:, 0]])
+        self.assertAlmostEqual(np.linalg.norm(n, axis=1).sum() / 2, 3.5, places=6)
+        self.assertTrue((n[:, 2] >= 0).all())
 
 
 if __name__ == "__main__":

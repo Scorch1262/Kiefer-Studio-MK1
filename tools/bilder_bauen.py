@@ -118,5 +118,27 @@ pal = bogen.quantize(255, method=Image.Quantize.MAXCOVERAGE)
 gif = [b.quantize(palette=pal, dither=Image.Dither.NONE) for b in bilder]
 gif[0].save(os.path.join(AUS, "animation.gif"), save_all=True, append_images=gif[1:], duration=1000 // fps, loop=0)
 print("GIF", round(os.path.getsize(os.path.join(AUS, "animation.gif")) / 1e6, 1), "MB", round(time.time() - t0), "s")
+# Gipsmodelle: Dateien mit Sockel und das Ergebnis im Schädel
+w.beispiel_gips()
+fertig()
+w.prog_knopf["pressen"].click()
+w.var_knopf["ohne"].click()
+w.h_werte.setChecked(False)
+w.h_kontakt.setChecked(False)
+w.resize(1307, 900)
+w.ansicht.blick("zaehne", True)
+w.ansicht.kam.abstand = 300
+paar = []
+for sockel, muskel in ((True, 0), (False, 0), (False, 35)):
+    w.h_sockel.setChecked(not sockel)
+    w.r_muskel.setValue(muskel)
+    bei(1.3)
+    w.ansicht.legende = None
+    paar.append(bild())
+b, h = paar[0].size
+r = Image.new("RGB", (b * 3 + 20, h - 70), (24, 29, 36))
+for i, im in enumerate(paar):
+    r.paste(im.crop((0, 0, b, h - 70)), (i * (b + 10), 0))
+r.resize((1500, round(r.height * 1500 / r.width)), Image.LANCZOS).save(os.path.join(AUS, "gips.png"))
 print("Mindestbreite", w.minimumSizeHint())
 w.close()

@@ -414,7 +414,7 @@ class KontaktBild(QWidget):
             p.setFont(f)
             p.setPen(QColor(T.GEDAEMPFT))
             p.drawText(QRectF(x0 + 8, 4, b, 14), Qt.AlignLeft, name)
-            if self.umriss is None:
+            if self.umriss is None or len(self.umriss) < 3:
                 continue
             U = self.umriss
             lo, hi = U.min(0), U.max(0)

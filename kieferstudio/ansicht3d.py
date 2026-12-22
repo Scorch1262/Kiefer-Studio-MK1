@@ -714,7 +714,7 @@ class Ansicht3D(QOpenGLWidget):
             k = self.kam.abstand * 2 * np.tan(np.radians(12)) / max(self.height(), 1)
             self.kam.ziel += (-r * d.x() + o * d.y()) * k
         elif e.buttons() & Qt.LeftButton:
-            self.kam.gier -= d.x() * 0.35
+            self.kam.gier += d.x() * 0.35             # Modell folgt der Maus: nach rechts ziehen dreht nach rechts
             self.kam.nick = float(np.clip(self.kam.nick + d.y() * 0.35, -89, 89))
         self.update()
 
@@ -730,7 +730,7 @@ class Ansicht3D(QOpenGLWidget):
         self.update()
 
     def keyPressEvent(self, e):
-        s = {Qt.Key_Left: (4, 0), Qt.Key_Right: (-4, 0), Qt.Key_Up: (0, 4), Qt.Key_Down: (0, -4)}.get(e.key())
+        s = {Qt.Key_Left: (-4, 0), Qt.Key_Right: (4, 0), Qt.Key_Up: (0, 4), Qt.Key_Down: (0, -4)}.get(e.key())
         if s:
             self.kam.gier += s[0]
             self.kam.nick = float(np.clip(self.kam.nick + s[1], -89, 89))

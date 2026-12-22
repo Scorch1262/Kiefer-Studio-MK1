@@ -115,14 +115,15 @@ def scan_objekte(fall, neu=True):
         n = fall.scan[k]
         if n is None:
             continue
+        if fall.sockel_weg:
+            n = fall.zahnbogen(k)
         m = n.bewegt(fall.matrix(k))
         if neu or merk.get(k, (None,))[0] is not n:
             z = fall.zahnfleisch(k, m.V, m.F, m.N)
-            merk[k] = (n, hohlschattierung(m.V, m.F, m.N), np.stack([1 - z, z, 0 * z], 1),
-                       fall.ohne_sockel(k, m.V, m.F))
-        _, ao, p, f_ohne = merk[k]
+            merk[k] = (n, hohlschattierung(m.V, m.F, m.N), np.stack([1 - z, z, 0 * z], 1))
+        _, ao, p = merk[k]
         aus.append(Objekt("scan_" + k, "zaehne", "fest" if k == "ok" else "uk", m.V,
-                          f_ohne if fall.sockel_weg else m.F, m.N, ao, p=p, farbe=(0.93, 0.90, 0.84),
+                          m.F, m.N, ao, p=p, farbe=(0.93, 0.90, 0.84),
                           farbe2=ZAHNFLEISCH, glanz=0.32, kontakt=1 if k == "ok" else 2))
     n = fall.schiene
     if n is not None:
@@ -204,6 +205,7 @@ class Hauptfenster(QMainWindow):
         mitte.addWidget(self._rechts())
         v.addWidget(self._fuss())
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._abspielen)
+        QShortcut(QKeySequence(Qt.Key_M), self, activated=self._muskeln_umschalten)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self.bild_speichern)
 
     def _kopf(self):
@@ -335,6 +337,7 @@ class Hauptfenster(QMainWindow):
         m = QMenu(self.b_bsp)
         m.addAction("Gleichmäßiger Biss", lambda: self.beispiel(False))
         m.addAction("Zu hoher Zahn oben links (Überlastung)", lambda: self.beispiel(True))
+        m.addAction("Zwei Gipsmodelle mit Sockel, einzeln gescannt", self.beispiel_gips)
         self.b_bsp.setMenu(m)
         self.b_tausch = QPushButton("Ober/Unter tauschen")
         self.b_tausch.clicked.connect(self._tauschen)
@@ -352,6 +355,19 @@ class Hauptfenster(QMainWindow):
         self.b_neu = QPushButton("Neu automatisch platzieren")
         self.b_neu.clicked.connect(self._neu_platzieren)
         k.inhalt.addWidget(self.b_neu)
+        self.c_biss = QComboBox()
+        for n, x in (("Biss: automatisch erkennen", "auto"), ("Biss: aus den Scan-Dateien", "datei"),
+                     ("Biss: aus den Zahnflächen berechnen", "berechnet")):
+            self.c_biss.addItem(n, x)
+        self.c_biss.setToolTip("Automatisch: Liegen beide Dateien schon im Schlussbiss, wird er übernommen – sonst "
+                               "berechnet.\nAus den Dateien: Lage der Scans zueinander unverändert lassen.\n"
+                               "Berechnen: Zahnreihen auf beste Verzahnung setzen (einzeln gescannte Gipsmodelle).")
+        self.c_biss.currentIndexChanged.connect(self._biss_gewaehlt)
+        k.inhalt.addWidget(self.c_biss)
+        self.b_vorschlag = QPushButton("Nächster Bissvorschlag")
+        self.b_vorschlag.setToolTip("Sitzt der Biss nicht wie am Gipsmodell? Zeigt die nächstbeste Verzahnung.")
+        self.b_vorschlag.clicked.connect(self._biss_vorschlag)
+        k.inhalt.addWidget(self.b_vorschlag)
         platz = k
         # ---- Feinjustierung
         k = Karte("Von Hand nachstellen", True, False)
@@ -380,11 +396,22 @@ class Hauptfenster(QMainWindow):
             g.addWidget(f, z * 2 + 1, sp)
             self.fein.append(f)
         k.inhalt.addLayout(g)
+        h = QHBoxLayout()
+        h.setSpacing(6)
         b = QPushButton("Zurücksetzen")
         b.setObjectName("mini")
         b.clicked.connect(self._fein_null)
-        k.inhalt.addWidget(b, 0, Qt.AlignLeft)
+        h.addWidget(b)
         self.b_fein0 = b
+        b = QPushButton("Biss einrasten")
+        b.setObjectName("mini")
+        b.setToolTip("Unterkiefer grob richtig hinschieben, dann hier drücken: Er rastet in die nächste gute "
+                     "Verzahnung ein.")
+        b.clicked.connect(self._biss_einrasten)
+        h.addWidget(b)
+        h.addStretch(1)
+        self.b_einrasten = b
+        k.inhalt.addLayout(h)
         fein = k
         # ---- Simulation
         k = Karte("Simulation")
@@ -424,20 +451,41 @@ class Hauptfenster(QMainWindow):
             b.setFocusPolicy(Qt.TabFocus)
             b.clicked.connect(lambda _=False, s=s: self.ansicht.blick(s))
             h.addWidget(b)
-        h.addStretch(0)
+        h.addStretch(1)
+        v.addLayout(h)
+        # ---- Muskeln: Deckkraft und Farbe
+        h = QHBoxLayout()
+        h.setSpacing(8)
+        l = QLabel("Muskeln sichtbar")
+        l.setObjectName("gedaempft")
+        self.r_muskel = QSlider(Qt.Horizontal)
+        self.r_muskel.setRange(0, 100)
+        self.r_muskel.setValue(100)
+        self.r_muskel.setPageStep(25)
+        self.r_muskel.setMinimumWidth(90)
+        self.r_muskel.setAccessibleName("Muskeln: Deckkraft")
+        self.l_muskel_wert = QLabel("100 %")
+        self.l_muskel_wert.setObjectName("wert")
+        self.l_muskel_wert.setFixedWidth(44)
+        for w in (l, self.r_muskel, self.l_muskel_wert):
+            w.setToolTip("Deckkraft der Kaumuskeln: 100 % = fest, 0 % = unsichtbar (Taste M schaltet sie aus und ein)")
+        h.addWidget(l)
+        h.addWidget(self.r_muskel, 3)
+        h.addWidget(self.l_muskel_wert)
+        h.addSpacing(8)
         self.c_farbe = QComboBox()
         for n, s in (("Farbe: Anspannung", "spannung"), ("Farbe: Dehnung", "dehnung"),
                      ("Farbe: Veränderung", "delta")):
             self.c_farbe.addItem(n, s)
         self.c_farbe.setAccessibleName("Muskelfarbe")
         self.c_farbe.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.c_farbe.setMinimumContentsLength(10)
+        self.c_farbe.setMinimumContentsLength(13)
         self.c_farbe.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.c_farbe.setMaximumWidth(210)
         self.c_farbe.setToolTip("Was die Muskelfarbe zeigt:\nAnspannung – momentane Kraft\nDehnung – Länge gegenüber dem "
                                 "Schlussbiss\nVeränderung – Unterschied mit Schiene zu ohne Schiene")
         self.c_farbe.currentIndexChanged.connect(self._farbe_gewechselt)
-        h.addWidget(self.c_farbe, 1)
+        h.addWidget(self.c_farbe, 2)
         v.addLayout(h)
         # ---- 3D
         self.ansicht = Ansicht3D()
@@ -580,6 +628,11 @@ class Hauptfenster(QMainWindow):
             r.valueChanged.connect(lambda x, s=s: self._sicht(s, x / 100))
             self.r_sicht[s] = r
             k.inhalt.addLayout(l)
+        # Der Muskel-Regler über der 3D-Ansicht und dieser hier gehören zusammen
+        r, o = self.r_sicht["muskel"], self.r_muskel
+        r.valueChanged.connect(o.setValue)
+        o.valueChanged.connect(r.setValue)
+        o.valueChanged.connect(lambda x: self.l_muskel_wert.setText("aus" if x == 0 else f"{x} %"))
         self.h_kontakt = QCheckBox("Kontaktfolie auf den Zähnen (rot = Druck)")
         self.h_kontakt.setChecked(True)
         self.h_kontakt.toggled.connect(self._kontakt_an)
@@ -590,7 +643,7 @@ class Hauptfenster(QMainWindow):
         self.h_werte.toggled.connect(lambda: self._zeichnen(True))
         self.h_geist = QCheckBox("Lage ohne Schiene als Umriss einblenden")
         self.h_geist.toggled.connect(lambda: self._zeichnen(True))
-        self.h_sockel = QCheckBox("Modellsockel der Scans ausblenden")
+        self.h_sockel = QCheckBox("Sockel der Gipsmodelle ausblenden")
         self.h_sockel.setChecked(True)
         self.h_sockel.toggled.connect(self._sockel)
         for w in (self.h_kontakt, self.h_boden, self.h_werte, self.h_geist, self.h_sockel):
@@ -637,6 +690,15 @@ class Hauptfenster(QMainWindow):
         self.lade({"ok": os.path.join(o, "Beispiel_Oberkiefer_zu_hoher_Zahn.stl" if fruehkontakt
                                       else "Beispiel_Oberkiefer.stl"), "uk": os.path.join(o, "Beispiel_Unterkiefer.stl"),
                    "schiene": os.path.join(o, "Beispiel_Knirschschiene_Oberkiefer.stl")}, merken=False)
+
+    def beispiel_gips(self):
+        """Künstliche Gipsmodelle ohne gemeinsamen Biss – Sockel und Biss löst das Programm selbst."""
+        if self._beschaeftigt:
+            return
+        o = os.path.join(datenordner(), "beispiele")
+        self.fall.schiene, self.fall.guete["schiene"] = None, None
+        self.lade({"ok": os.path.join(o, "Beispiel_Gips_Oberkiefer.stl"),
+                   "uk": os.path.join(o, "Beispiel_Gips_Unterkiefer.stl")}, merken=False)
 
     def lade(self, dateien, merken=True):
         """dateien: {'ok'|'uk'|'schiene': Pfad}"""
@@ -723,6 +785,32 @@ class Hauptfenster(QMainWindow):
         for k in fall.fein:
             fall.fein[k][:] = 0
         self._starte(lambda m: self._alles(m, fall, True, True), self._uebernehmen)
+
+    # ------------------------------------------------------------------ Biss
+    def _biss_gewaehlt(self):
+        self.fall.biss_wahl = self.c_biss.currentData()
+        if self.fall.scan["ok"] is not None and self.fall.scan["uk"] is not None:
+            if self._beschaeftigt:
+                return
+            self._neu_platzieren()
+
+    def _biss_vorschlag(self):
+        fall = self.fall
+
+        def arbeit(m):
+            m(0.2, "Setze den nächsten Bissvorschlag ein …")
+            fall.biss_vorschlag()
+            return self._alles(m, fall, False, False)
+        self._starte(arbeit, self._uebernehmen)
+
+    def _biss_einrasten(self):
+        fall = self.fall
+
+        def arbeit(m):
+            m(0.05, "Suche die nächste gute Verzahnung …")
+            fall.biss_einrasten(lambda x: m(0.05 + 0.6 * x, ""))
+            return self._alles(m, fall, False, False)
+        self._starte(arbeit, self._uebernehmen)
 
     # ------------------------------------------------------------------ Sitz/Feinjustierung
     def _sitz(self):
@@ -870,6 +958,13 @@ class Hauptfenster(QMainWindow):
         for b in (self.b_bsp, *self.sitz.buttons()):
             b.setEnabled(frei)
         self.b_tausch.setEnabled(frei and scans)
+        beide = self.fall.scan["ok"] is not None and self.fall.scan["uk"] is not None
+        self.c_biss.setEnabled(frei)
+        n = len(self.fall.biss_liste) if beide else 0
+        self.b_vorschlag.setEnabled(frei and n > 1)
+        self.b_vorschlag.setText(f"Nächster Bissvorschlag ({self.fall.biss_nr + 1} von {n})" if n > 1 else
+                                 "Nächster Bissvorschlag")
+        self.b_einrasten.setEnabled(frei and beide)
         self.b_neu.setEnabled(frei and (scans or self.fall.schiene is not None))
         self.prog_knopf["einsetzen"].setEnabled(mit)
         self.prog_knopf["einsetzen"].setToolTip("" if mit else "Zuerst eine Knirschschiene laden")
@@ -909,6 +1004,10 @@ class Hauptfenster(QMainWindow):
         if any(f.scan.values()):
             z.append(f'<p style="margin:0;color:{T.GEDAEMPFT}">Schädelgröße an den Zahnbogen angepasst: '
                      f'{zahl((f.anat.skala - 1) * 100, 0, True)} %</p>')
+        q = f.biss_guete
+        if q is not None and f.biss_quelle != "Scan-Dateien" and any(f.scan.values()):
+            z.append(f'<p style="margin:0;color:{T.GEDAEMPFT}">Schneidezähne: {zahl(q.overjet)} mm waagerecht, '
+                     f'{zahl(q.ueberbiss)} mm senkrecht überlappt</p>')
         if f.guete["schiene"]:
             z.append(f'<p style="margin:0;color:{T.GEDAEMPFT}">Spalt Schiene–Zähne: '
                      f'{zahl(f.guete["schiene"][1], 2)} mm</p>')
@@ -963,7 +1062,8 @@ class Hauptfenster(QMainWindow):
         self.gd.setze(k.gelenk, v.ohne.gelenkweg, mit.gelenkweg if mit else None)
         Rb = k.Rb
         U, _ = self.karten["ohne"][1].punkte(9)
-        U = U[np.abs(U[:, 0] - np.median(U[:, 0])) < 40]
+        if len(U):
+            U = U[np.abs(U[:, 0] - np.median(U[:, 0])) < 40]
         d = [((e.kontakte @ Rb.T)[:, :2], e.kontaktkraft) if e is not None else None for e in (v.ohne, mit)]
         self.kb.setze(U[:, :2], *d)
 
@@ -1248,7 +1348,16 @@ class Hauptfenster(QMainWindow):
 
     def _sicht(self, s, x):
         self.ansicht.sicht[s] = x
+        if self.prog.checkedButton().property("k") == "ueberlastung":
+            self._zeichnen(True)
         self.ansicht.update()
+
+    def _muskeln_umschalten(self):
+        """Taste M: Muskeln aus und wieder ein (mit der letzten Deckkraft)."""
+        x = self.r_muskel.value()
+        if x > 0:
+            self._muskel_vorher = x
+        self.r_muskel.setValue(0 if x > 0 else getattr(self, "_muskel_vorher", 100))
 
     def _sockel(self, an):
         self.fall.sockel_weg = an
@@ -1340,7 +1449,7 @@ class Hauptfenster(QMainWindow):
         m.setTextFormat(Qt.RichText)
         m.setText(f"<b>{APP_NAME}</b> · Version {__version__}<br><br>"
                   "Maus: links drehen · rechts verschieben · Rad zoomen · Doppelklick zurück<br>"
-                  "Leertaste: Animation anhalten/abspielen · Strg+S: Bild speichern")
+                  "Leertaste: Animation anhalten/abspielen · M: Muskeln aus/ein · Strg+S: Bild speichern")
         m.setInformativeText(
             HINWEIS + "<br><br>Ob mit einer Schiene weniger gepresst wird, hängt von der Person ab und lässt sich nicht "
             "aus der Form berechnen. Dafür gibt es den Regler „Angenommene Entspannung“.<br><br>"

@@ -1,4 +1,4 @@
-# Kiefer-Studio-MK1 · v1.1.1
+# Kiefer-Studio-MK1 · v1.2.0
 
 Lokales Windows-Programm (eine einzelne exe, keine Web-App), das 3D-Scans von Ober- und Unterkiefer
 automatisch in einen menschlichen Schädel setzt, eine Knirschschiene einfügt und sichtbar macht, wie
@@ -19,6 +19,11 @@ Daten übertragen.
 
 ![Überlastung](docs/ueberlastung.png)
 
+**Scans von Gipsmodellen:** Der Sockel wird erkannt und ausgeblendet, der Biss aus den Zahnflächen berechnet. Die Muskeln
+lassen sich stufenlos durchscheinend bis unsichtbar stellen.
+
+![Gipsmodelle](docs/gips.png)
+
 > **Wichtig:** Das ist ein mechanisches Rechenmodell zur Veranschaulichung. Es ist kein Medizinprodukt und
 > ersetzt keine zahnärztliche Untersuchung. Individuell sind nur die Scans und die Schiene – Schädel,
 > Gelenke und Muskeln sind ein Durchschnittsmodell.
@@ -32,7 +37,20 @@ Daten übertragen.
    jeweils ohne, mit Schiene oder als Vergleich nebeneinander.
 
 Zum Ausprobieren gibt es den Knopf **Beispiel** (künstliche Scans, keine Patientendaten; auch im Ordner `beispiele/`):
-einmal mit gleichmäßigem Biss und einmal mit einem zu hohen Zahn oben links, der eine deutliche Überlastung auslöst.
+mit gleichmäßigem Biss, mit einem zu hohen Zahn oben links, der eine deutliche Überlastung auslöst, und als zwei einzeln
+gescannte Gipsmodelle mit Sockel.
+
+### Gipsmodelle
+
+Scans von Gipsabdrücken einfach wie andere Scans laden. Für Lage, Größe und Biss zählen nur die Zahnkronen; Sockel, Gaumen
+und Umschlagfalte stören nicht mehr. Den Sockel blendet das Programm aus, unter **Anzeige** lässt er sich wieder einblenden.
+
+Zwei einzeln gescannte Modelle enthalten keinen gemeinsamen Biss, er muss berechnet werden. Bitte mit dem echten Biss
+vergleichen. Passt er nicht:
+
+1. **Nächster Bissvorschlag** (Karte „Platzierung“) zeigt die nächstbeste Verzahnung.
+2. Oder unter **Von Hand nachstellen** den Unterkiefer grob richtig hinschieben und **Biss einrasten** drücken.
+3. Wurden die Modelle zusammengesteckt gescannt, die Auswahl auf **Biss: aus den Scan-Dateien** stellen.
 
 ### Überlastung beim lockeren Zubeißen
 
@@ -48,6 +66,8 @@ stehen alle Werte als Tabelle, dazu wo die Zähne zuerst auftreffen. **Vergleich
 | Mausrad | Zoomen |
 | Doppelklick | Zurück zur Schrägansicht |
 | Leertaste | Animation anhalten / abspielen |
+| Regler „Muskeln sichtbar“ über dem Bild | Muskeln durchscheinend bis unsichtbar |
+| M | Muskeln aus / ein |
 | Strg + S | Bild speichern |
 
 **Muskelfarbe:** *Anspannung* zeigt die momentane Kraft, *Dehnung* die Länge gegenüber dem Schlussbiss,
@@ -75,8 +95,13 @@ eine langsamere Software-Darstellung an (`Kiefer-Studio-MK1.exe --software`).
 
 ## So wird gerechnet
 
-- **Platzierung:** Der Zahnbogen wird aus 24 Startlagen auf die Zähne des Modellschädels eingepasst (ICP). Die
+- **Platzierung:** Der Scan wird aus 24 Startlagen grob auf den Modellschädel gelegt. Dann werden die Zahnkronen als
+  schmaler Wall über ihrer Umgebung erkannt und nur sie genau auf die Modellzähne eingepasst (ICP). Die
   Scans behalten ihre echte Größe, der Schädel wird passend skaliert und der Kieferknochen an den Zahnbogen gezogen.
+- **Biss ohne gemeinsame Aufnahme:** Viele Unterkieferlagen werden verglichen, die besten unter leichtem Druck
+  zusammengesetzt. Gewertet wird viel gleichmäßiger Kontakt rechts und links, dazu übliche Stellung der Schneidezähne und
+  Mittellinien. Bei künstlichen Gipsmodellen mit bekanntem Biss lag die Abweichung bei rund 0,1 mm, mit mehreren
+  fehlenden Backenzähnen bei 1 bis 1,6 mm.
 - **Schiene:** Ihre Innenseite wird auf die Zahnkronen gelegt. Der verbleibende Spalt wird angezeigt.
 - **Biss:** Der Unterkiefer ist ein starrer Körper mit sechs Freiheitsgraden. Gesucht wird die Lage, in der
   Muskelkräfte, Zahnkontakte und Kiefergelenke im Gleichgewicht sind – einmal ohne und einmal mit Schiene.

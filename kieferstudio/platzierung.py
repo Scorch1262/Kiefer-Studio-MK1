@@ -120,8 +120,9 @@ class Passung:
 
 
 def grob_einpassen(P, N, zP, zN, skala=True, s0=1.0, melden=None, von=0.0, bis=1.0,
-                   a_ziel=0.80, a_scan=0.55):
-    """Findet die Lage ohne jede Vorgabe: 24 Startlagen, die besten werden verfeinert."""
+                   a_ziel=0.80, a_scan=0.55, alle=False):
+    """Findet die Lage ohne jede Vorgabe: 24 Startlagen, die besten werden verfeinert.
+    alle=True: Liste der bis zu drei besten, deutlich verschiedenen Lagen."""
     # Grobsuche auf stark ausgedünnten Punkten, Feinsuche auf den vollen
     gP, gN = ausduennen(P, N, 2.2)
     hP, hN = ausduennen(zP, zN, 2.0)
@@ -158,6 +159,8 @@ def grob_einpassen(P, N, zP, zN, skala=True, s0=1.0, melden=None, von=0.0, bis=1
     aus.sort(key=lambda r: r[3])
     if melden:
         melden(bis)
+    if alle:
+        return [Passung(*b) for b in aus]
     b = aus[0]
     return Passung(*b, zweit=aus[1][3] if len(aus) > 1 else 0.0)
 

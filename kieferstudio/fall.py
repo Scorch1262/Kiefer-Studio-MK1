@@ -6,10 +6,12 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.spatial import cKDTree
 
+from . import biss
+from . import bogen as bg
 from . import platzierung as pl
 from .anatomie import Anatomie, verformung
-from .mechanik import Hoehenkarte, Kiefer, Lage, drehmatrix, drehvektor
-from .netz import ausduennen, flaechenpunkte
+from .mechanik import Hoehenkarte, Lage, drehmatrix, drehvektor
+from .netz import Netz, ausduennen, flaechenpunkte, groesstes_stueck
 
 HAERTE = {"hart": 250.0, "mittel": 90.0, "weich": 30.0}     # N/mm³, Zahn-Schiene-Kontakt
 
@@ -69,22 +71,58 @@ class Fall:
         self.meldungen = []
         self.sockel_weg = True
         self.biss_quelle = "Modell"
+        self.biss_wahl = "auto"                            # "auto", "datei" oder "berechnet"
+        self.biss_guete = None
+        self.biss_liste = []                               # Vorschläge: (Lage UK relativ zum OK, Güte)
+        self.biss_nr = 0
         self.versatz = {"ok": None, "uk": None}
         self._punkte = {}
+        self._dicht = {}
+        self._krone_maske = {}
+        self._schnitt = {}                                 # Kiefer -> (Scan, Scan ohne Sockel)
+        self._bogen = {}                                   # Kiefer -> (Bogen, Lage beim Erkennen)
 
     # ------------------------------------------------------------------ Scans platzieren
     def setze_scan(self, kiefer, netz):
         self.scan[kiefer] = netz
         self.fein[kiefer][:] = 0
-        self._punkte.pop(kiefer, None)
+        for c in (self._punkte, self._dicht, self._bogen, self._schnitt):
+            c.pop(kiefer, None)
         self.guete[kiefer] = None
 
     def tauschen(self):
         """Ober- und Unterkiefer-Datei vertauschen."""
         self.scan["ok"], self.scan["uk"] = self.scan["uk"], self.scan["ok"]
-        self._punkte = {{"ok": "uk", "uk": "ok"}[k]: v for k, v in self._punkte.items()}
+        for n in ("_punkte", "_dicht"):
+            setattr(self, n, {{"ok": "uk", "uk": "ok"}[k]: v for k, v in getattr(self, n).items()})
+        self._bogen, self._schnitt = {}, {}
         for k in ("ok", "uk"):
             self.fein[k][:] = 0
+
+    def _d(self, k):
+        """Dichte Punkte (0,45 mm) für die Zahnbogen-Erkennung."""
+        if k not in self._dicht:
+            self._dicht[k] = bg.dichte_punkte(*groesstes_stueck(self.scan[k].V, self.scan[k].F, 0.02))
+        return self._dicht[k]
+
+    def _zahnbogen_finden(self, k, kron, melden):
+        """Lage und Größe des Scans allein aus den Zahnkronen; Sockel und Gaumen zählen nicht mit."""
+        P, N = self._p(k)
+        vorl = self.basis.vorlage(k)[:2]
+        lagen = pl.grob_einpassen(P, N, *vorl, melden=melden, von=0.0, bis=0.4, alle=True)
+        D, DN = self._d(k)
+        best = None
+        for i, r in enumerate(lagen):
+            q, m, _ = bg.kronen_einpassen(D, DN, r, kron, self.basis.Rb, -1 if k == "ok" else 1)
+            melden(0.4 + 0.6 * (i + 1) / len(lagen))
+            if m.sum() >= 200 and (best is None or q.fehler < best[0].fehler):
+                best = q, m
+            if best is not None and best[0].fehler < 3.3:
+                break
+        if best is None:
+            return pl.Passung(np.eye(3), np.zeros(3), 1.0, 99.0)
+        self._krone_maske[k] = best[1]
+        return best[0]
 
     def _p(self, k):
         if k not in self._punkte:
@@ -100,48 +138,61 @@ class Fall:
             self.biss_quelle = "Modell"
             self.auto = {"ok": np.eye(4), "uk": np.eye(4)}
             return
-        roh, vorl = {}, {}
+        roh = {}
+        Rb = self.basis.Rb
+        kron = {k: bg.vorlage_kronen(self.basis, k) for k in da}
         for i, k in enumerate(da):
-            P, N = self._p(k)
-            vorl[k] = self.basis.vorlage(k)[:2]
             a, b = 0.6 * i / len(da), 0.6 * (i + 1) / len(da)
-            roh[k] = pl.grob_einpassen(P, N, *vorl[k], melden=melden, von=a, bis=b)
-            if roh[k].fehler > 9:
+            roh[k] = self._zahnbogen_finden(k, kron[k], lambda x: melden(a + (b - a) * x))
+            if roh[k].fehler > 7.0:
                 raise PlatzierungsFehler(
                     f"Im {NAME[k]}-Scan wurde kein Zahnbogen erkannt. Bitte prüfen, ob die richtige Datei "
                     "geladen ist (ganzer Kiefer, Einheit mm).")
         s = float(np.exp(np.mean([np.log(roh[k].s) for k in da])))
-        g = float(np.clip(1 / s, 0.90, 1.20))
-        fein = {}
+        g = float(np.clip(1 / s, 0.85, 1.25))
         for k in da:
-            P, N = self._p(k)
+            P, N = self._d(k)
             r = roh[k]
-            c = P.mean(0)
-            t = g * (r.s * r.R @ c + r.t) - r.R @ c
-            fein[k] = pl.fein_einpassen(P, N, vorl[k][0] * g, vorl[k][1], pl.Passung(r.R, t, 1.0, 0.0))
-            self.auto[k] = fein[k].matrix()
-        melden(0.7)
+            c = r.R @ P[self._krone_maske[k]].mean(0)
+            t = g * (r.s * c + r.t) - c
+            fein, _, bogen = bg.kronen_einpassen(P, N, pl.Passung(r.R, t, 1.0, 0.0),
+                                                 (kron[k][0] * g, kron[k][1], kron[k][2]), Rb,
+                                                 -1 if k == "ok" else 1, skala=False)
+            self.auto[k] = fein.matrix()
+            self._bogen[k] = (bogen, self.auto[k].copy())
+            self._schnitt.pop(k, None)
+        melden(0.65)
         self.biss_quelle = "Modell"
+        self.biss_guete, self.biss_liste, self.biss_nr = None, [], 0
         if len(da) == 2:
-            if self._schon_im_biss(g):
+            passt = self.biss_wahl != "berechnet" and self._schon_im_biss(g)
+            datei = self.biss_wahl == "datei" or passt
+            if datei:
                 self.auto["uk"] = self.auto["ok"].copy()
                 self.biss_quelle = "Scan-Dateien"
                 self.meldungen.append(Meldung("ok", "Biss aus den Scan-Dateien übernommen (beide liegen schon "
-                                                    "richtig zueinander)."))
+                                                    "richtig zueinander)." if self.biss_wahl == "auto" else
+                                              "Biss wie gewünscht aus den Scan-Dateien übernommen."))
+                if not passt:
+                    self.meldungen.append(Meldung("warnung", "In den Dateien liegen die Zahnreihen nicht im Schlussbiss "
+                                                             "zueinander. Besser „Biss: aus den Zahnflächen berechnen“ "
+                                                             "wählen."))
             else:
-                self.auto["uk"] = self._biss_suchen(self._flaeche("ok", g), self._flaeche("uk", g), "uk")
+                self.auto["uk"] = self._biss_suchen(self._kronenflaeche("ok"), self._kronenflaeche("uk"), "uk",
+                                                    melden=lambda x: melden(0.65 + 0.2 * x))
                 self.biss_quelle = "berechnet"
                 self.meldungen.append(Meldung("hinweis", "Die Dateien enthalten keinen gemeinsamen Biss. "
                                                          "Die Zahnreihen wurden auf bestmögliche Verzahnung gesetzt. "
-                                                         "Genauer wird es mit Scans, die im Schlussbiss "
-                                                         "exportiert sind."))
+                                                         "Bitte mit dem echten Biss vergleichen; passt er nicht, "
+                                                         "hilft „Nächster Bissvorschlag“."))
+                self._biss_pruefen()
         elif len(da) == 1:
             k = da[0]
             # Gegenkiefer kommt aus dem Modell: den Scan auf die Modellzähne beißen lassen
             if k == "uk":
-                self.auto["uk"] = self._biss_suchen(self._modell("ok", g), self._flaeche("uk", g), "uk")
+                self.auto["uk"] = self._biss_suchen(self._modell("ok", g), self._kronenflaeche("uk"), "uk", False)
             else:
-                self.auto["ok"] = self._biss_suchen(self._flaeche("ok", g), self._modell("uk", g), "ok")
+                self.auto["ok"] = self._biss_suchen(self._kronenflaeche("ok"), self._modell("uk", g), "ok", False)
             self.biss_quelle = "Gegenkiefer aus Modell"
             self.meldungen.append(Meldung("hinweis", f"Nur der {NAME[k]} ist geladen – als Gegenkiefer dienen die "
                                                      "Zähne des Modellschädels."))
@@ -177,8 +228,22 @@ class Fall:
                 falsch.append(k)
         return falsch
 
-    def _flaeche(self, k, g=None):
-        m = self.scan[k].bewegt(self.matrix(k))
+    def zahnbogen(self, k):
+        """Scan ohne Sockel (Scan-Koordinaten). Ohne erkannten Zahnbogen: der ganze Scan."""
+        n = self.scan[k]
+        if k not in self._schnitt or self._schnitt[k][0] is not n:
+            aus = n
+            if k in self._bogen:
+                b, M = self._bogen[k]
+                Rb = self.basis.Rb
+                V, F = bg.ohne_sockel((n.V @ M[:3, :3].T + M[:3, 3]) @ Rb.T, n.F, b, k == "ok")
+                if len(F) >= 100:
+                    aus = Netz(((V @ Rb - M[:3, 3]) @ M[:3, :3]).astype(np.float32), F.astype(np.int32), name=n.name)
+            self._schnitt[k] = (n, aus)
+        return self._schnitt[k][1]
+
+    def _flaeche(self, k):
+        m = self.zahnbogen(k).bewegt(self.matrix(k))
         return [(m.V, m.F)]
 
     def _modell(self, k, g):
@@ -202,50 +267,98 @@ class Fall:
         if w > 16 or np.linalg.norm(D[:3, :3] @ c + D[:3, 3] - c) > 10:
             return False
         uk = self.scan["uk"].bewegt(self.auto["ok"])
-        ho, hu = self._karten(self._flaeche("ok"), [(uk.V, uk.F)], 0.4)
+        ho, hu = self._karten(self._kronenflaeche("ok"), [(uk.V, self._kronendreiecke("uk"))], 0.4)
         beide = ho.gueltig() & hu.gueltig()
         if beide.sum() * 0.16 < 120:
             return False
         luft = np.sort((ho.H - hu.H)[beide])
         eng = luft[int(0.01 * len(luft))]
-        return -1.2 < eng < 2.0
+        if not -1.2 < eng < 2.0:
+            return False
+        # beide Seiten müssen nahe beieinander stehen, sonst liegen die Scans nur zufällig ähnlich
+        x = np.nonzero(beide)[1]
+        mitte = 0.5 * (x.min() + x.max())
+        d = (ho.H - hu.H)[beide]
+        return all(m.sum() > 200 and np.quantile(d[m], 0.03) < 2.5 for m in (x < mitte, x >= mitte))
 
-    def _biss_suchen(self, ok, uk, beweglich):
-        """Drückt die Zahnreihen aus mehreren Startlagen zusammen und nimmt die beste Verzahnung."""
-        Rb = self.basis.Rb
-        ho, hu = self._karten(ok, uk)
-        P, _ = hu.punkte(4)
-        mitte = P.mean(0) @ Rb
-        k = Kiefer(Rb, np.array([mitte, mitte]), mitte, [])
-        k.setze_kontakt(ho, hu, haerte=40.0, schritt=3)
-        if len(k.P) < 50:
+    def _kronendreiecke(self, k, tief=8.0, rand=2.5):
+        """Dreiecke der Zahnkronen samt schmalem Saum – ohne Sockel und Zahnfleisch hinter den Zähnen."""
+        n = self.scan[k]
+        b, M = self._bogen[k]
+        V = (n.V @ M[:3, :3].T + M[:3, 3]) @ self.basis.Rb.T
+
+        def innen(X):
+            t, w = b.tiefe(X)
+            return (w <= rand) & (t < tief)
+        F = n.F[innen(V)[n.F].all(1)]
+        # große Dreiecke (Sockelflächen, geschlossene Löcher) müssen auch in der Mitte zum Zahnbogen gehören
+        D = V[F]
+        gross = np.nonzero(np.ptp(D, axis=1).max(1) > 1.5)[0]
+        for a, c in ((0, 1), (1, 2), (2, 0)):
+            gross = gross[innen(0.5 * (D[gross, a] + D[gross, c]))]
+        weg = np.ptp(D, axis=1).max(1) > 1.5
+        weg[gross] = False
+        F = F[~weg]
+        return F if len(F) > 50 else n.F
+
+    def _kronenflaeche(self, k):
+        M = self.auto[k]
+        return [(self.scan[k].V @ M[:3, :3].T + M[:3, 3], self._kronendreiecke(k))]
+
+    def _biss_suchen(self, ok, uk, beweglich, weit=True, melden=None, vorgabe=1.0,
+                     bleiben=0.0):
+        """Setzt die Zahnreihen in die beste Verzahnung. Gibt die neue Lage des beweglichen Kiefers zurück."""
+        such = biss.Bisssuche(ok, uk, self.basis.Rb)
+        such.vorgabe, such.bleiben = vorgabe, bleiben
+        e = such.suchen(weit, melden=melden)
+        if e is None:
             return self.auto[beweglich]
-        kand = []
-        for dx in (-1.5, 0.0, 1.5):
-            for dy in (-3.5, -1.75, 0.0, 1.75, 3.5):
-                # von unten kommend zusammendrücken
-                start = Lage(Rb.T @ np.array([dx, dy, 0.0]))
-                b = k.P @ Rb.T + np.array([dx, dy, 0.0])
-                h, _, _, da = ho.abtasten(b[:, 0], b[:, 1])
-                if da.sum() < 50:
-                    continue
-                start.t = start.t + Rb[2] * float(np.min((h - b[:, 2])[da]) - 0.02)
-                lage, _, _ = k.loesen(None, start, frei=True, kraft_frei=(mitte, Rb[2] * 80.0), max_it=80)
-                b = lage.anwenden(k.P, mitte) @ Rb.T
-                h, _, _, da = ho.abtasten(b[:, 0], b[:, 1])
-                if da.sum() < 50:
-                    continue
-                luft = np.clip((h - b[:, 2])[da], 0, 2.5)
-                kipp = np.degrees(np.linalg.norm(lage.w))
-                weg = np.linalg.norm(Rb @ lage.t)
-                kand.append((luft.mean() + 0.012 * kipp ** 1.5 + 0.02 * weg + 40 / da.sum(), lage))
-        if not kand:
-            return self.auto[beweglich]
-        lage = min(kand, key=lambda x: x[0])[1]
-        M = lage.matrix(mitte)
+        lage, self.biss_guete = e
+        M = lage.matrix(such.mitte)
         if beweglich == "uk":
+            o = np.linalg.inv(self.auto["ok"])
+            self.biss_liste = [(o @ l.matrix(such.mitte) @ self.auto["uk"], q) for l, q in such.vorschlaege()]
+            self.biss_nr = 0
             return M @ self.auto["uk"]
         return np.linalg.inv(M) @ self.auto["ok"]
+
+    def _biss_pruefen(self):
+        q = self.biss_guete
+        if q is None:
+            return
+        if min(q.rechts, q.links) < 6:
+            self.meldungen.append(Meldung("warnung", "Die Zahnreihen greifen nur schlecht ineinander. Unterkiefer "
+                                                     "unter „Von Hand nachstellen“ grob richtig hinschieben und dann "
+                                                     "„Biss einrasten“ drücken."))
+
+    def biss_einrasten(self, melden=lambda x: None):
+        """Von der jetzigen (von Hand eingestellten) Lage aus in die nächste gute Verzahnung setzen."""
+        if self.scan["ok"] is None or self.scan["uk"] is None:
+            return False
+        for k in ("ok", "uk"):
+            self.auto[k] = self.matrix(k)
+            self.fein[k][:] = 0
+        vor = self.auto["uk"].copy()
+        self.auto["uk"] = self._biss_suchen(self._kronenflaeche("ok"), self._kronenflaeche("uk"), "uk", False, melden,
+                                            vorgabe=0.6, bleiben=0.12)
+        self.biss_quelle = "von Hand + eingerastet"
+        self.meldungen = [m for m in self.meldungen if "Biss" not in m.text and "Zahnreihen" not in m.text]
+        self._knochen_anpassen(self.anat.skala)
+        self._biss_pruefen()
+        return not np.allclose(vor, self.auto["uk"])
+
+    def biss_vorschlag(self, nr=None):
+        """Nächsten (oder den nr-ten) Bissvorschlag einsetzen. Gibt die Nummer zurück."""
+        if len(self.biss_liste) < 2:
+            return self.biss_nr
+        self.biss_nr = (self.biss_nr + 1 if nr is None else nr) % len(self.biss_liste)
+        for k in ("ok", "uk"):
+            self.fein[k][:] = 0
+        M, self.biss_guete = self.biss_liste[self.biss_nr]
+        self.auto["uk"] = self.auto["ok"] @ M
+        self.biss_quelle = f"berechnet (Vorschlag {self.biss_nr + 1})"
+        self._knochen_anpassen(self.anat.skala)
+        return self.biss_nr
 
     def _knochen_anpassen(self, g):
         versatz = {"ok": None, "uk": None}
@@ -287,25 +400,6 @@ class Fall:
                 d, _ = baum.query(t.V)
                 x = np.clip((2.8 - d) / 1.2, 0, 1) - 0.5 * np.clip((d - 2.8) / 2.0, 0, 1)
                 t.V = t.V - t.N * (1.0 * x)[:, None].astype(np.float32)
-
-    def ohne_sockel(self, k, V, F):
-        """Dreiecke des Zahnbogens (ohne Gipssockel/Modellboden); der Gaumen bleibt erhalten."""
-        zP, _, _ = self.basis.vorlage(k)
-        zP = zP * self.anat.skala
-        if self.versatz.get(k) is not None:
-            zP = zP + verformung(zP, *self.versatz[k])
-        Rb = self.basis.Rb
-        c = V[F].mean(1)
-        weit = np.linalg.norm(V[F[:, 0]] - V[F[:, 1]], axis=1) > 4.0       # lange Sockelflächen
-        d, _ = cKDTree(zP[::2]).query(c, workers=-1)
-        gut = (d < 5.0) & ~(weit & (d > 2.5))
-        if k == "ok":
-            from scipy.spatial import Delaunay
-            huelle = Delaunay((zP[::7] @ Rb.T)[:, :2])
-            B = c @ Rb.T
-            tief = (zP @ Rb[2]).min()
-            gut |= (huelle.find_simplex(B[:, :2]) >= 0) & (B[:, 2] < tief + 30) & (d < 26) & ~weit
-        return F[gut] if gut.sum() > 0.15 * len(F) else F
 
     def zahnfleisch(self, k, V, F, N):
         """Schätzt je Scan-Eckpunkt den Zahnfleischanteil (0..1) aus der angepassten Vorlage."""

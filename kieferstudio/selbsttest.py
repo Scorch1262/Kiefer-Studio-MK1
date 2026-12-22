@@ -55,8 +55,19 @@ def pruefen(schreibe):
          f"rechts {mu[0] * 100:+.0f} %, links {mu[1] * 100:+.0f} %")
     soll("Schiene gleicht den hohen Zahn aus", max(ge2.max(), mu2[:12].max()) < 0.2)
 
+    g = Fall(f.basis)
+    for k, n in (("ok", "Beispiel_Gips_Oberkiefer.stl"), ("uk", "Beispiel_Gips_Unterkiefer.stl")):
+        g.setze_scan(k, lade_stl(os.path.join(o, n))[0])
+    g.scans_platzieren()
+    q = g.biss_guete
+    soll("Gipsmodelle: Biss gefunden", q is not None and 2.5 < q.overjet < 5 and abs(q.mitte) < 1 and
+         min(q.rechts, q.links) > 8, f"Schneidezähne {q.overjet:.1f} mm waagerecht, Mitte {q.mitte:+.1f} mm")
+    h = [np.ptp(g.zahnbogen(k).bewegt(g.matrix(k)).V @ g.basis.Rb[2]) for k in ("ok", "uk")]
+    soll("Gipsmodelle: Sockel ausgeblendet", h[0] < 26 and h[1] < 18, f"Höhe {h[0]:.0f} und {h[1]:.0f} mm")
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+    from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QPointF, Qt, QTimer
+    from PySide6.QtGui import QMouseEvent
     from PySide6.QtWidgets import QApplication
 
     from .fenster import Hauptfenster
@@ -91,6 +102,22 @@ def pruefen(schreibe):
             w.zeit = d * i / 12
             w._zeichnen(True)
     soll("Alle Animationen", len(w.ansicht.bilder) == 2 and "Kiefergelenk" in str(w.lt.zeilen))
+    # Ziehen nach rechts muss das Modell nach rechts drehen
+    a = w.ansicht
+    a.bilder = []
+    a.blick("vorn", True)
+
+    def bild_x():
+        VP, _ = a.kam.matrix(1.0)
+        x = VP @ np.append(w.fall.k.inzisal, 1.0)
+        return x[0] / x[3]
+    x0, p = bild_x(), QPointF(100, 100)
+    a.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p, p, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    p = QPointF(140, 100)
+    a.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p, p, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+    soll("Drehrichtung der Maus", bild_x() > x0 + 0.02)
+    w.r_muskel.setValue(0)
+    soll("Muskeln unsichtbar", a.sicht["muskel"] == 0 and w.r_sicht["muskel"].value() == 0)
     w.close()
     schreibe(f"Dauer {time.time() - t:.1f} s · {len(fehler)} Fehler")
     return fehler

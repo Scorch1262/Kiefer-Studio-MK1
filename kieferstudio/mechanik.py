@@ -306,7 +306,8 @@ class Kiefer:
 
         ziel: Liste (Richtung, Sollweg, Steifigkeit) am Schneidezahnpunkt (Knirschbewegung).
         frei=True: ohne Gelenk und Muskeln, nur Zusammendrücken der Zahnreihen mit
-        kraft_frei am Punkt der Zahnreihenmitte (zum Finden des Bisses)."""
+        kraft_frei am Punkt der Zahnreihenmitte (zum Finden des Bisses); wahlweise mit
+        weicher Führung um eine Bezugslage: (Punkt, Kraft, Nmm/rad, N/mm, R0, t0)."""
         L = start or Lage()
         R, t = drehmatrix(L.w), np.array(L.t, float)
         C = self.zentrum
@@ -377,11 +378,21 @@ class Kiefer:
                 g += J.T @ (k * d)
                 H += (J * k[:, None]).T @ J
         if frei:
-            X0, F = kraft_frei
+            X0, F, kr, kt, R0, t0 = kraft_frei if len(kraft_frei) == 6 else (*kraft_frei, 0.0, 0.0, None, None)
             X = R @ (X0 - C) + c2
             E -= float(F @ X)
             punkt(X, -F)
             H += np.diag([1e-3] * 3 + [1.0] * 3)
+            if kr:                                  # weiche Führung gegen Umkippen (Nmm/rad)
+                w = drehvektor(R @ R0.T)
+                E += 0.5 * kr * float(w @ w)
+                g[3:] += kr * w
+                H[3:, 3:] += kr * np.eye(3)
+            if kt:                                  # und gegen seitliches Wegrutschen (N/mm, in der Bissebene)
+                Q = kt * (np.eye(3) - np.outer(self.Rb[2], self.Rb[2]))
+                E += 0.5 * float((t - t0) @ Q @ (t - t0))
+                g[:3] += Q @ (t - t0)
+                H[:3, :3] += Q
             return E, g, H
         for s in range(2):
             X = R @ (self.kondylen[s] - C) + c2
