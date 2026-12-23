@@ -162,6 +162,25 @@ def pruefen(schreibe):
     soll("Schleifbereich: Rückgängig", e.abtrag.max() == 0)
     b.probieren.emit()
     soll("Version im Modell", w.seiten.currentIndex() == 0 and w.c_version.currentText() == e.name)
+    from .export import ExportDialog
+    with tempfile.TemporaryDirectory() as ordner:
+        d = ExportDialog("Schiene", [("Original", None), (e.name, e)], (e.name, e), ordner, w)
+        d.e_ordner.setText(f'"{os.path.join(ordner, "von Hand", "Test.stl")}"')
+        d._aufteilen()
+        ziel = d.ziele()[0][0]
+        soll("Speicherort von Hand", b.speichere(d.ziele()) and os.path.getsize(ziel) > 1e6
+             and ziel.endswith(os.path.join("von Hand", "Test.stl")), os.path.basename(ziel))
+        d.deleteLater()
+    kopf = len(a.objekte)
+    w.zeige_modell(True, True)
+    w.prog_knopf["oeffnen"].setChecked(True)
+    w.zeit = 1.9
+    w._zeichnen(True)
+    sp = a.bilder[0].spannung
+    soll("Erweitertes Modell", len(a.objekte) == kopf + 95 and a.sicht["rumpf"] == 1 and len(sp) == 32 and sp[22:].max() > 0.2,
+         f"{len(a.objekte)} Teile, Zungenbeinmuskeln beim Öffnen bis {sp[22:].max() * 100:.0f} %")
+    w.zeige_modell(False, True)
+    soll("Zurück zum Kopf", a.sicht["rumpf"] == a.sicht["mimik"] == a.sicht["hals"] == 0 and a.kam.abstand < 700)
     w.r_muskel.setValue(0)
     soll("Muskeln unsichtbar", a.sicht["muskel"] == 0 and w.r_sicht["muskel"].value() == 0)
     w.close()

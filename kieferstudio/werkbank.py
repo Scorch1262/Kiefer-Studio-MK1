@@ -4,16 +4,17 @@ from __future__ import annotations
 import os
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QPolygonF, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
-                               QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
+                               QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem, QMessageBox,
                                QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import APP_NAME
 from . import thema as T
 from .ansicht3d import Ansicht3D, Bild, Objekt
 from .bausteine import Karte, Kennzahl, zahl
+from .export import ExportDialog, letzter_ordner
 from .netz import eckpunkt_normalen, schreibe_stl
 from .schleifen import DICKE_MAX, SPUR, querschnitt
 
@@ -56,6 +57,7 @@ class SchleifAnsicht(Ansicht3D):
     def __init__(self, eltern=None):
         super().__init__(eltern)
         self.setAccessibleName("3D-Ansicht der Schiene")
+        self.benennen = False
         self.setMouseTracking(True)
         self.schliff = None
         self.M, self.rahmen = np.eye(4), np.eye(3)
@@ -578,11 +580,9 @@ class Werkbank(QWidget):
         b.clicked.connect(self.probieren)
         self.b["probieren"] = b
         k.inhalt.addWidget(b)
-        b = QPushButton("Als STL speichern")
-        m = QMenu(b)
-        m.addAction("Gewählte Version …", self.export)
-        m.addAction("Alle Versionen in einen Ordner …", self.export_alle)
-        b.setMenu(m)
+        b = QPushButton("Als STL speichern …")
+        b.setToolTip("Speicherort und Dateiname selbst festlegen; eine oder alle Versionen")
+        b.clicked.connect(lambda: self.export())
         self.b["export"] = b
         k.inhalt.addWidget(b)
         versionen = k
@@ -1139,46 +1139,35 @@ class Werkbank(QWidget):
         t.blockSignals(False)
 
     # ------------------------------------------------------------------ Speichern
-    def _dateiname(self, v):
-        basis = os.path.splitext(self.fall.schiene.name or "Schiene")[0]
-        return f"{basis}_{'Original' if v is None else v.name}.stl".replace(" ", "_")
-
     def _schreibe(self, pfad, v):
         n = self.fall.schiene_form(v)
         schreibe_stl(pfad, n.V, n.F, f"{APP_NAME} {'Original' if v is None else v.name}")
 
-    def export(self):
-        v = self.schliff.aktiv
-        p, _ = QFileDialog.getSaveFileName(self, "Version als STL speichern",
-                                           os.path.join(self.fenster._ordner(), self._dateiname(v)), "STL-Datei (*.stl)")
-        if not p:
-            return
-        if not p.lower().endswith(".stl"):
-            p += ".stl"
-        try:
-            self._schreibe(p, v)
-            self.melde.emit(f"Gespeichert: {os.path.basename(p)}", "")
-        except OSError as e:
-            QMessageBox.warning(self, APP_NAME, f"Die Datei konnte nicht gespeichert werden ({e.strerror}).")
+    def export(self, alle=False):
+        """Fragt Speicherort und Namen ab und schreibt eine oder alle Versionen als STL."""
+        S = self.schliff
+        name = lambda v: "Original" if v is None else v.name             # noqa: E731
+        basis = os.path.splitext(self.fall.schiene.name or "Schiene")[0]
+        d = ExportDialog(basis, [(name(v), v) for v in self._alle()], (name(S.aktiv), S.aktiv),
+                         letzter_ordner(self.fenster._ordner()), self)
+        if alle:
+            d.was.button(1).click()
+        if d.exec() == QDialog.Accepted:
+            self.speichere(d.ziele())
 
-    def export_alle(self):
-        if not self.schliff.versionen:
-            self.melde.emit("Es gibt noch keine geschliffene Version", T.AMBER)
-            return
-        o = QFileDialog.getExistingDirectory(self, "Ordner für die STL-Dateien wählen", self.fenster._ordner())
-        if not o:
-            return
-        ziele = [(os.path.join(o, self._dateiname(v)), v) for v in self.schliff.versionen]
-        da = [os.path.basename(p) for p, _ in ziele if os.path.exists(p)]
-        if da and QMessageBox.question(self, APP_NAME, "Diese Dateien gibt es dort schon und werden ersetzt:\n\n"
-                                       + "\n".join(da) + "\n\nFortfahren?") != QMessageBox.Yes:
-            return
+    def speichere(self, ziele):
+        """ziele: [(Pfad, Version)]. Legt den Ordner bei Bedarf an."""
+        ordner = os.path.dirname(ziele[0][0])
         try:
+            os.makedirs(ordner, exist_ok=True)
             for p, v in ziele:
                 self._schreibe(p, v)
-            self.melde.emit(f"{len(ziele)} STL-Dateien gespeichert", "")
         except OSError as e:
-            QMessageBox.warning(self, APP_NAME, f"Die Dateien konnten nicht gespeichert werden ({e.strerror}).")
+            QMessageBox.warning(self, APP_NAME, f"Speichern nicht möglich ({e.strerror or e}):\n{e.filename or ordner}")
+            return False
+        QSettings().setValue("export_ordner", ordner)
+        self.melde.emit(f"Gespeichert: {ziele[0][0]}" if len(ziele) == 1 else f"{len(ziele)} STL-Dateien gespeichert in {ordner}", "")
+        return True
 
     def werte_tabelle(self):
         """Schleifwerte als Zeilen für die CSV-Datei: je Version Kennzahlen, je Messpunkt Abtrag und Material."""

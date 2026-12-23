@@ -70,6 +70,7 @@ class Fall:
         self.schiene_kiefer = "ok"
         self.schiene_rel = np.eye(4)                       # Lage der Schiene relativ zum Kiefer
         self.schliff = None                                # geschliffene Versionen (Schliff), siehe schleifen.py
+        self.rumpf = None                                  # Hals und Brustkorb, erst bei Bedarf geladen (siehe rumpf.py)
         self.anat = basis
         self.meldungen = []
         self.sockel_weg = True

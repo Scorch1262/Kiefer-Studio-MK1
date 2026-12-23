@@ -64,6 +64,9 @@ QListWidget, QTableWidget {{ background: {FELD}; border: 1px solid {LINIE2}; bor
 QListWidget::item {{ padding: 5px 7px; }}
 QListWidget::item:hover, QTableWidget::item:hover {{ background: {KARTE2}; }}
 QListWidget::item:selected, QTableWidget::item:selected {{ background: #3A3120; color: {AMBER}; }}
+QLineEdit#eingabe {{ background: {FELD}; border: 1px solid {LINIE2}; border-radius: 4px; padding: 6px 8px;
+   selection-background-color: {TEAL}; selection-color: {FELD}; }}
+QLineEdit#eingabe:focus {{ border: 1px solid {TEAL}; }}
 QListWidget QLineEdit {{ background: {KARTE2}; border: 1px solid {TEAL}; padding: 1px 4px; }}
 QTableWidget::item {{ padding: 0 4px; }}
 QTableWidget {{ font-size: 8.5pt; }}

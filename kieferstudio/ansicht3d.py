@@ -43,12 +43,14 @@ uniform int uMuskel, uKontakt; uniform mat3 uRb; uniform mat4 uMandInv; uniform 
 uniform vec4 uKarteG;                      // x0, y0, Zelle, Schwelle
 uniform vec2 uKarteN; uniform float uInnen, uSchatten, uEigen;
 uniform float uGlut0, uGlut1, uGlut2, uGelenkS, uGelenkR; uniform vec3 uGelenkP, uGelenkF;
+uniform int uNr; uniform float uSehne;
 void main(){
+  if(uNr>0){ aus=vec4(float(uNr%256)/255.0,float(uNr/256)/255.0,0.0,1.0); return; }     // nur Teil-Nummer
   vec3 N=normalize(vNor), V=normalize(uAuge-vPos);
   bool hinten=dot(N,V)<0.0; if(hinten) N=-N;
   vec3 c=uFarbe0*vTeil.x+uFarbe1*vTeil.y+uFarbe2*vTeil.z;
   if(uMuskel==1){
-    float sehne=smoothstep(0.90,1.0,vW)+smoothstep(0.10,0.0,vW)*0.6; c=mix(c,vec3(0.80,0.74,0.68),sehne*0.35); }
+    float sehne=smoothstep(0.90,1.0,vW)+smoothstep(0.10,0.0,vW)*0.6; c=mix(c,vec3(0.80,0.74,0.68),sehne*0.35*uSehne); }
   if(hinten) c*=uInnen;
   float ao=mix(1.0,vAo,0.92*uSchatten); ao=ao*ao*(3.0-2.0*ao)*0.35+ao*0.65;
   if(uKontakt>0){
@@ -114,6 +116,9 @@ class Objekt:
     farbe3: tuple = None                    # Spalte 3 von p (sonst wie farbe)
     M: np.ndarray = None                    # eigene Lage (4x4), falls V nicht in Schädelkoordinaten liegt
     eigen: float = 0.0                      # 0..1: Farbe unabhängig vom Licht zeigen (Messfarben)
+    sehne: float = 1.0                      # Muskelenden heller zeichnen (0: Sehnen stehen in p, Farbe farbe2)
+    titel: str = ""                         # Name unter dem Mauszeiger
+    info: str = ""
     daten: np.ndarray = None                # Kopie der Puffer-Daten für schnelle Teiländerungen
     vao: object = None
     vbo: object = None
@@ -135,6 +140,7 @@ class Bild:
     glut: np.ndarray = None          # Leuchten je Muskel
     gelenk: tuple = None             # (Punkt, Farbe, Stärke, Radius) des hervorgehobenen Gelenks
     liste: list = None               # gestapelte Beschriftung [(Punkt, Text, Farbe)]
+    spannung: np.ndarray = None      # Anspannung je Muskel (0..1) für die Beschriftung unter dem Mauszeiger
 
 
 class Kamera:
@@ -189,14 +195,18 @@ BLICKE = {
     "kauflaeche": ("Kaufläche", [0, 60, -46, 235, 180, 80]),
     "unten": ("Unten", [0, 40, -30, 420, 0, -62]),
 }
+# Erweitertes Modell: die Übersichten zeigen Kopf bis Brustkorb, „Unten“ schaut am Brustkorb vorbei unter das Kinn
+BLICKE_WEIT = {"schraeg": [0, -4, -130, 1530, 40, 3], "vorn": [0, 0, -130, 1530, 0, 0], "rechts": [0, -8, -130, 1530, 90, 0],
+               "links": [0, -8, -130, 1530, -90, 0], "unten": [0, 46, -46, 470, 0, -27]}
 BLICK_LAST = [0, 16, -8, 470, 80, 2]      # Seitenansicht für „Überlastung“ (zweites Bild gespiegelt)
 
 
 class Ansicht3D(QOpenGLWidget):
     dateien = Signal(list)
     fehler = Signal(str)
-    ABSTAND = 60, 1100                        # erlaubter Kameraabstand (mm)
-    DURCHSICHTIG = ("schaedel", "mandibula", "zahnfleisch", "mundboden", "muskel", "schiene", "gegenkiefer", "original")
+    ABSTAND = 60, 1900                        # erlaubter Kameraabstand (mm)
+    DURCHSICHTIG = ("rumpf", "schaedel", "mandibula", "zahnfleisch", "zunge", "mundboden", "hals", "muskel", "mimik",
+                    "platysma", "schiene", "gegenkiefer", "original")
 
     def __init__(self, eltern=None):
         super().__init__(eltern)
@@ -208,7 +218,16 @@ class Ansicht3D(QOpenGLWidget):
         self.objekte = []
         self._neu, self._weg = [], []
         self.sicht = {"schaedel": 1.0, "mandibula": 1.0, "muskel": 1.0, "schiene": 0.72, "mundboden": 0.0,
-                      "zahnfleisch": 1.0}
+                      "zahnfleisch": 1.0, "rumpf": 0.0, "zunge": 0.0, "hals": 0.0, "mimik": 0.0, "platysma": 0.0}
+        self.weit = False                     # erweitertes Modell mit Hals und Brustkorb
+        self.benennen = True                  # Name des Teils unter dem Mauszeiger zeigen
+        self._name = None                     # (Objekt, Position, Bild-Nr.)
+        self._fbo_nr = None
+        self._name_takt = QTimer(self)
+        self._name_takt.setSingleShot(True)
+        self._name_takt.setInterval(90)
+        self._name_takt.timeout.connect(self._name_suchen)
+        self.setMouseTracking(True)
         self.kontaktfolie = True
         self.bilder = [Bild()]
         self.karten = {}                      # 'ohne'/'mit' -> (OK, UK)
@@ -280,7 +299,7 @@ class Ansicht3D(QOpenGLWidget):
             o.vao = None
         self._neu = list(self.objekte)
         self._tex, self._tex_neu = {}, True
-        self._fbo = self._fbo_tiefe = None
+        self._fbo = self._fbo_tiefe = self._fbo_nr = None
         self.bereit = True
 
     def _hochladen(self, o):
@@ -450,7 +469,7 @@ class Ansicht3D(QOpenGLWidget):
         self._ueberlagern(p)
         p.end()
 
-    def _zeichne(self, bild, VP, auge, feld, kam):
+    def _zeichne(self, bild, VP, auge, feld, kam, nummern=False):
         g, z = self.g, bild.zustand
         self.prog.bind()
         _, rechts, oben = kam.achsen()
@@ -477,7 +496,7 @@ class Ansicht3D(QOpenGLWidget):
                 return 0.0
             a = (bild.sicht or self.sicht).get(o.gruppe, 1.0)
             if o.muskel is not None and bild.deckung is not None:
-                a *= max(bild.deckung[i] for i in o.muskel)
+                a *= max(bild.deckung[i] for i in o.muskel if i is not None)
             return a * schiene_da if o.gruppe == "schiene" else a
 
         def eines(o, a, mat=None, farbe=None, ohne_kontakt=False):
@@ -489,6 +508,7 @@ class Ansicht3D(QOpenGLWidget):
             self._f("uRand", 0.55 if o.gruppe == "schiene" else 0.16)
             self._f("uInnen", o.innen)
             self._f("uEigen", o.eigen)
+            self._f("uSehne", o.sehne)
             gs = 0.0 if bild.gelenk is None or farbe else bild.gelenk[2]
             self._f("uGelenkS", gs)
             if gs > 0:
@@ -498,7 +518,7 @@ class Ansicht3D(QOpenGLWidget):
             f = [farbe or o.farbe, farbe or o.farbe2, farbe or o.farbe3 or o.farbe]
             self._f("uSchatten", 0.0 if farbe else 1.0)
             if o.muskel is not None and bild.farben is not None:
-                f = [bild.farben[i] if i is not None else o.farbe for i in o.muskel]
+                f = [bild.farben[i] if i is not None else f[j] for j, i in enumerate(o.muskel)]
             for i in range(3):
                 self._v3(f"uFarbe{i}", f[i])
                 b = 0.0
@@ -506,7 +526,9 @@ class Ansicht3D(QOpenGLWidget):
                     b = bild.bauch[o.muskel[i]]
                 self._f(f"uBauch{i}", b)
                 if o.art == "muskel":
-                    gl = bild.glut[o.muskel[i]] if o.muskel is not None and bild.glut is not None else 0.0
+                    gl = 0.0
+                    if o.muskel is not None and bild.glut is not None and o.muskel[i] is not None:
+                        gl = bild.glut[o.muskel[i]]
                     self._f(f"uGlut{i}", gl)
             t = self._tex.get((kontakt, o.kontakt)) if (o.kontakt and kontakt and not ohne_kontakt) else None
             self._i("uKontakt", o.kontakt if t else 0)
@@ -520,6 +542,14 @@ class Ansicht3D(QOpenGLWidget):
             o.vao.release()
 
         g.glDisable(0x0BE2)
+        if nummern:
+            for nr, o in enumerate(self.objekte):
+                if alpha(o) > 0.25 and o.vao is not None:
+                    self._i("uNr", nr + 1)
+                    eines(o, 1.0, ohne_kontakt=True)
+            self._i("uNr", 0)
+            return
+        self._i("uNr", 0)
         for o in self.objekte:
             if alpha(o) >= 0.995:
                 eines(o, 1.0)
@@ -549,6 +579,98 @@ class Ansicht3D(QOpenGLWidget):
             for o, a in teil:
                 eines(o, a, mat, farbe, mat is not None)
 
+    # ------------------------------------------------------------------ Name unter dem Mauszeiger
+    def teil_bei(self, pos):
+        """(Objekt, Bild-Nr.) unter dem Bildpunkt oder None. Zeichnet dazu 5 × 5 Bildpunkte mit Teil-Nummern."""
+        if self.g is None or not self.objekte or self._neu:
+            return None
+        for nr, (x0, y0, b, h, VP) in enumerate(getattr(self, "_teile", [])):
+            if x0 <= pos.x() < x0 + b and y0 <= pos.y() < y0 + h:
+                break
+        else:
+            return None
+        n = 5
+        T_ = np.eye(4)
+        T_[0, 0], T_[1, 1] = b / n, h / n
+        T_[0, 3] = -((pos.x() - x0) / b * 2 - 1) * b / n
+        T_[1, 3] = -(1 - (pos.y() - y0) / h * 2) * h / n
+        bild = self.bilder[nr]
+        kam = self.kam.gespiegelt() if bild.spiegeln else self.kam
+        self.makeCurrent()
+        g = self.g
+        if self._fbo_nr is None:
+            f = QOpenGLFramebufferObjectFormat()
+            f.setAttachment(QOpenGLFramebufferObject.CombinedDepthStencil)
+            self._fbo_nr = QOpenGLFramebufferObject(n, n, f)
+        self._fbo_nr.bind()
+        g.glViewport(0, 0, n, n)
+        g.glDisable(0x0C11)
+        g.glClearColor(0, 0, 0, 1)
+        g.glDepthMask(1)
+        g.glColorMask(1, 1, 1, 1)
+        g.glClear(GL_DEPTH | GL_COLOR | GL_STENCIL)
+        g.glEnable(0x0B71)
+        g.glDepthFunc(0x0203)
+        self._zeichne(bild, T_ @ VP, self.kam.ziel, None, kam, True)
+        self.prog.release()
+        g.glDisable(0x0B71)
+        c = self._fbo_nr.toImage().pixelColor(n // 2, n // 2)
+        self._fbo_nr.release()
+        g.glBindFramebuffer(0x8D40, self.defaultFramebufferObject())
+        self.doneCurrent()
+        i = c.red() + 256 * c.green() - 1
+        return (self.objekte[i], nr) if 0 <= i < len(self.objekte) else None
+
+    def _name_suchen(self):
+        pos = getattr(self, "_zeiger", None)
+        t = self.teil_bei(pos) if pos is not None and self.benennen else None
+        neu = (t[0], pos, t[1]) if t is not None and t[0].titel else None
+        if (neu is None) != (self._name is None) or neu is not None:
+            self._name = neu
+            self.update()
+
+    def _name_weg(self):
+        self._name_takt.stop()
+        self._zeiger = None
+        if self._name is not None:
+            self._name = None
+            self.update()
+
+    def _namensschild(self, p):
+        o, pos, nr = self._name
+        zeilen = [(o.titel, T.TEXT, True)]
+        if o.info:
+            zeilen.append((o.info, T.GEDAEMPFT, False))
+        sp = self.bilder[nr].spannung if nr < len(self.bilder) else None
+        if sp is not None and o.muskel is not None:
+            i = [m for m in o.muskel if m is not None]
+            if len(set(i)) == 3:
+                t = " · ".join(f"{n} {sp[m] * 100:.0f} %" for n, m in zip(("vorn", "Mitte", "hinten"), i))
+            else:
+                t = f"{sp[i[0]] * 100:.0f} %"
+            zeilen.append(("Anspannung " + t, T.AMBER, False))
+        f = QFont(self.font())
+        f.setPointSizeF(9)
+        b = 0
+        for t, _fw, fett in zeilen:
+            f.setBold(fett)
+            p.setFont(f)
+            b = max(b, p.fontMetrics().horizontalAdvance(t))
+        b, h = b + 22, 18 * len(zeilen) + 10
+        x, y = pos.x() + 18, pos.y() + 18
+        if x + b > self.width() - 10:
+            x = max(10, pos.x() - 14 - b)
+        if y + h > self.height() - 10:
+            y = pos.y() - 14 - h
+        p.setPen(QPen(QColor(T.LINIE2), 1))
+        p.setBrush(T.farbe(T.KARTE, 238))
+        p.drawRoundedRect(QRectF(x, y, b, h), 5, 5)
+        for i, (t, fw, fett) in enumerate(zeilen):
+            f.setBold(fett)
+            p.setFont(f)
+            p.setPen(QColor(fw))
+            p.drawText(QRectF(x + 11, y + 5 + 18 * i, b, 18), Qt.AlignLeft | Qt.AlignVCenter, t)
+
     def aufraeumen(self):
         """Grafikspeicher freigeben, solange der Kontext noch lebt."""
         if self.g is None:
@@ -561,7 +683,7 @@ class Ansicht3D(QOpenGLWidget):
                 if t is not None:
                     t.destroy()
         self._tex, self.objekte, self._weg = {}, [], []
-        self._fbo = self._fbo_tiefe = None
+        self._fbo = self._fbo_tiefe = self._fbo_nr = None
         self.doneCurrent()
         self.g = None
 
@@ -610,10 +732,16 @@ class Ansicht3D(QOpenGLWidget):
                     p.drawLine(QPointF(x0, y0), QPointF(x0 + b, y0))
         if self.legende:
             self._legende(p)
+        if self._name is not None:
+            self._namensschild(p)
         if self.hinweis:
             f = QFont(self.font())
             f.setPointSizeF(10)
             p.setFont(f)
+            br = min(p.fontMetrics().horizontalAdvance(self.hinweis) + 26, W - 40)
+            p.setPen(Qt.NoPen)
+            p.setBrush(T.farbe(T.FELD, 190))
+            p.drawRoundedRect(QRectF((W - br) / 2, H - 92, br, 24), 5, 5)
             p.setPen(QColor(T.GEDAEMPFT))
             p.drawText(QRectF(20, H - 92, W - 40, 24), Qt.AlignCenter, self.hinweis)
         if self.drop_aktiv:
@@ -715,15 +843,30 @@ class Ansicht3D(QOpenGLWidget):
 
     # ------------------------------------------------------------------ Kamera/Maus
     def blick(self, schluessel, sofort=False):
-        v = np.array(BLICK_LAST if schluessel == "last" else BLICKE[schluessel][1], float)
+        self._name_weg()
+        v = np.array(BLICK_LAST if schluessel == "last" else self.weit and BLICKE_WEIT.get(schluessel)
+                     or BLICKE[schluessel][1], float)
         self.nur_uk = schluessel == "kauflaeche"
         a = self.kam.vektor()
         v[4] = a[4] + (v[4] - a[4] + 180) % 360 - 180        # kürzester Weg
+        self._fahre_zu(v, sofort)
+
+    def modell(self, weit, sofort=False):
+        """Zwischen Kopf und erweitertem Modell wechseln: Blickrichtung bleibt, der Ausschnitt passt sich an."""
+        self.weit = weit
+        self.nur_uk = False
+        a = self.kam.vektor()
+        v = np.array((BLICKE_WEIT["schraeg"] if weit else BLICKE["schraeg"][1])[:4] + [a[4], np.clip(a[5], -30, 40)], float)
+        self._name_weg()
+        self._fahre_zu(v, sofort)
+
+    def _fahre_zu(self, v, sofort):
         if sofort:
+            self._kamtimer.stop()
             self.kam.setzen(v)
             self.update()
             return
-        self._von, self._ziel = a, v
+        self._von, self._ziel = self.kam.vektor(), v
         self._uhr.start()
         self._kamtimer.start()
 
@@ -742,12 +885,19 @@ class Ansicht3D(QOpenGLWidget):
         return 1
 
     def mousePressEvent(self, e):
+        self._name_weg()
         self._maus = e.position()
         self._vz = self._spiegelbild(e.position())
         self._kamtimer.stop()
 
     def mouseMoveEvent(self, e):
-        if self._maus is None:
+        if self._maus is None or not e.buttons():
+            self._zeiger = e.position()
+            if self._name is not None:                                   # Schild läuft sofort mit, der Name folgt gleich
+                self._name = (self._name[0], self._zeiger, self._name[2])
+                self.update()
+            if self.benennen and not self._name_takt.isActive():
+                self._name_takt.start()
             return
         d = e.position() - self._maus
         d.setX(d.x() * self._vz)
@@ -765,10 +915,15 @@ class Ansicht3D(QOpenGLWidget):
     def mouseReleaseEvent(self, e):
         self._maus = None
 
+    def leaveEvent(self, e):
+        self._name_weg()
+        super().leaveEvent(e)
+
     def mouseDoubleClickEvent(self, e):
         self.blick("schraeg")
 
     def wheelEvent(self, e):
+        self._name_weg()
         self.kam.abstand = float(np.clip(self.kam.abstand * 0.9988 ** e.angleDelta().y(), *self.ABSTAND))
         self._kamtimer.stop()
         self.update()

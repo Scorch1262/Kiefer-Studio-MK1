@@ -23,6 +23,7 @@ from .fall import NAME, Fall, Meldung, PlatzierungsFehler
 from .mechanik import Lage
 from .netz import NetzFehler, lade_stl
 from .platzierung import art_aus_name
+from .rumpf import ZUNGENBEIN, Rumpf, ZungenbeinKraft
 from .schleifen import SPUR, Schliff
 from .werkbank import Werkbank, wirkungstabelle
 
@@ -47,7 +48,18 @@ UNTERSCHIED = [(0.0, (0.13, 0.86, 0.78)), (0.5, (0.45, 0.33, 0.33)), (1.0, (1.0,
 SPANN_MAX, DEHN_MAX = 0.80, 0.15
 # Ansicht „Überlastung“: Knochen durchscheinend, damit Gelenke und innere Muskeln sichtbar sind
 SICHT_LAST = {"schaedel": 0.20, "mandibula": 0.36, "zahnfleisch": 0.45, "muskel": 1.0, "schiene": 0.72,
-              "mundboden": 0.0, "zaehne": 1.0}
+              "mundboden": 0.0, "zaehne": 1.0, "rumpf": 0.0, "zunge": 0.0, "hals": 0.0, "platysma": 0.0, "mimik": 0.0}
+FLEISCH, SEHNE = (0.62, 0.37, 0.34), (0.84, 0.79, 0.72)      # Muskeln ohne berechnete Kraft, Sehnen
+RUMPF_LEISTE = [      # Schalter im erweiterten Modell: (Schlüssel, Beschriftung, Zeichengruppen, Hinweis)
+    ("skelett", "Skelett", ("rumpf",), "Halswirbelsäule, obere Brustwirbel, Rippen, Brustbein, Schlüsselbeine, Schulterblätter"),
+    ("mund", "Mundboden", ("mundboden", "zunge"), "Digastricus, Mylohyoideus, Geniohyoideus, Genioglossus und oberer "
+                                                  "Schlundschnürer"),
+    ("hals", "Zungenbein", ("hals",), "Stylohyoideus, Sternohyoideus, Omohyoideus, Sternothyroideus, Thyrohyoideus – sie "
+                                      "halten das Zungenbein, an dem die Mundöffner ziehen"),
+    ("platysma", "Platysma", ("platysma",), "Hautmuskel vom Unterkiefer über den Hals bis zum Schlüsselbein"),
+    ("mimik", "Gesicht", ("mimik",), "Gesichtsmuskeln mit Ansatz am Ober- oder Unterkiefer, zum Beispiel Buccinator und "
+                                     "Mentalis"),
+]
 KURZ = {"Pterygoideus medialis": "Pterygoideus med.", "Masseter, oberflächlich": "Masseter, oberfl."}
 
 
@@ -99,14 +111,38 @@ def objekte_bauen(fall: Fall):
             if name in MUNDBODEN:
                 gruppe = "mundboden"
             teile = [m[0] for m in MUSKELN if m[4] == name]
+            if name == "digast_h":                                       # beide Bäuche ziehen gleich stark
+                teile = ["digast_v"]
             if teile:
                 i = [muskel_index(s, seite) for s in teile]
                 muskel = tuple(i if len(i) == 3 else [i[0]] * 3)
         zahn = t.gruppe.startswith("zahn")
         aus.append(Objekt(t.name, gruppe, art, t.V, t.F, t.N, t.ao, t.w, t.p, farben[t.gruppe],
                           0.35 if zahn else 0.08 if t.gruppe != "muskel" else 0.12,
-                          {"zahn_ok": 1, "zahn_uk": 2}.get(t.gruppe, 0), muskel))
+                          {"zahn_ok": 1, "zahn_uk": 2}.get(t.gruppe, 0), muskel, titel=t.titel, info=t.info))
+    if fall.rumpf is not None:
+        aus += rumpf_objekte(fall)
     aus += scan_objekte(fall)
+    return aus
+
+
+def rumpf_objekte(fall):
+    """Zeichenobjekte des erweiterten Modells: Wirbelsäule, Brustkorb und die weiteren Muskeln am Kiefer."""
+    aus = []
+    n = 2 * len(MUSKELN)
+    # Muskeln liegen außen auf den Scans, aber nicht außen um einen Gipssockel herum
+    scans = [fall.anzeigenetz(k)[0].bewegt(fall.matrix(k)).V for k in ("ok", "uk") if fall.scan[k] is not None]
+    for t in fall.rumpf.angepasst(fall.anat, np.vstack(scans) if scans else None):
+        name = "rumpf_" + t.name
+        if t.w is None:
+            aus.append(Objekt(name, "rumpf", "fest", t.V, t.F, t.N, t.ao, glanz=0.08 if t.gruppe == "knochen" else 0.2,
+                              farbe=(0.86, 0.80, 0.69) if t.gruppe == "knochen" else (0.66, 0.74, 0.76), titel=t.titel))
+            continue
+        muskel = None
+        if t.name[:-2] in ZUNGENBEIN:
+            muskel = (n + 2 * ZUNGENBEIN.index(t.name[:-2]) + "RL".index(t.name[-1]), None, None)
+        aus.append(Objekt(name, t.gruppe, "muskel", t.V, t.F, t.N, t.ao, t.w, t.p, FLEISCH, 0.12, 0, muskel, farbe2=SEHNE,
+                          sehne=0.0, titel=t.titel, info=t.info))
     return aus
 
 
@@ -129,7 +165,8 @@ def scan_objekte(fall, neu=True):
         _, ao, p = merk[k]
         aus.append(Objekt("scan_" + k, "zaehne", "fest" if k == "ok" else "uk", m.V,
                           m.F, m.N, ao, p=p, farbe=(0.93, 0.90, 0.84),
-                          farbe2=ZAHNFLEISCH, glanz=0.32, kontakt=1 if k == "ok" else 2))
+                          farbe2=ZAHNFLEISCH, glanz=0.32, kontakt=1 if k == "ok" else 2,
+                          titel="Scan " + ("Oberkiefer" if k == "ok" else "Unterkiefer")))
     if fall.schiene is not None:
         aus.append(schienen_objekt(fall, fall.schiene_form(), fall.version))
     return aus
@@ -144,7 +181,8 @@ def schienen_objekt(fall, n, version):
         merk["schiene"] = (n, hohlschattierung(m.V, m.F, m.N) * 0.4 + 0.6, np.stack([1 - x, x, 0 * x], 1))
     _, ao, p = merk["schiene"]
     return Objekt("schiene", "schiene", "schiene", m.V, m.F, m.N, ao, p=p, farbe=(0.36, 0.80, 0.92),
-                  farbe2=(1.0, 0.66, 0.26), glanz=0.75, kontakt=1 if fall.schiene_kiefer == "ok" else 2, innen=0.8)
+                  farbe2=(1.0, 0.66, 0.26), glanz=0.75, kontakt=1 if fall.schiene_kiefer == "ok" else 2, innen=0.8,
+                  titel="Knirschschiene" + ("" if version is None else f" · {version.name}"))
 
 
 def wirkung(v, k):
@@ -250,6 +288,7 @@ class Hauptfenster(QMainWindow):
         v.addWidget(self._fuss())
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._abspielen)
         QShortcut(QKeySequence(Qt.Key_M), self, activated=self._muskeln_umschalten)
+        QShortcut(QKeySequence(Qt.Key_E), self, activated=self._modell_umschalten)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self.bild_speichern)
 
     def _kopf(self):
@@ -527,10 +566,29 @@ class Hauptfenster(QMainWindow):
             h.addWidget(b)
         h.addStretch(1)
         v.addLayout(h)
-        # ---- Muskeln: Deckkraft und Farbe
+        # ---- Modell, Muskeln: Deckkraft und Farbe
         h = QHBoxLayout()
         h.setSpacing(8)
-        l = QLabel("Muskeln sichtbar")
+        g = QHBoxLayout()
+        g.setSpacing(5)
+        self.modell = QButtonGroup(self)
+        self.modell.setExclusive(True)
+        self.modell_knopf = []
+        for i, (n, tipp) in enumerate((("Kopf", "Nur Schädel, Unterkiefer und Kaumuskeln"),
+                                       ("Erweitert", "Zusätzlich Wirbelsäule und Brustkorb bis zur Mitte sowie alle Muskeln, "
+                                                     "die am Kiefer ansetzen oder über das Zungenbein mit ihm verbunden sind"))):
+            b = QPushButton(n)
+            b.setObjectName("chip")
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setFocusPolicy(Qt.TabFocus)
+            b.setToolTip(tipp + "\nTaste E wechselt zwischen beiden Modellen")
+            self.modell.addButton(b, i)
+            self.modell_knopf.append(b)
+            g.addWidget(b)
+        self.modell.idClicked.connect(lambda i: self.zeige_modell(i == 1))
+        h.addLayout(g)
+        l = QLabel("Muskeln")
         l.setObjectName("gedaempft")
         self.r_muskel = QSlider(Qt.Horizontal)
         self.r_muskel.setRange(0, 100)
@@ -542,7 +600,7 @@ class Hauptfenster(QMainWindow):
         self.l_muskel_wert.setObjectName("wert")
         self.l_muskel_wert.setFixedWidth(44)
         for w in (l, self.r_muskel, self.l_muskel_wert):
-            w.setToolTip("Deckkraft der Kaumuskeln: 100 % = fest, 0 % = unsichtbar (Taste M schaltet sie aus und ein)")
+            w.setToolTip("Deckkraft der Muskeln: 100 % = fest, 0 % = unsichtbar (Taste M schaltet sie aus und ein)")
         h.addWidget(l)
         h.addWidget(self.r_muskel, 3)
         h.addWidget(self.l_muskel_wert)
@@ -561,6 +619,22 @@ class Hauptfenster(QMainWindow):
         self.c_farbe.currentIndexChanged.connect(self._farbe_gewechselt)
         h.addWidget(self.c_farbe, 2)
         v.addLayout(h)
+        # ---- nur im erweiterten Modell: was davon zu sehen ist
+        self.leiste_weit = QWidget()
+        h = QHBoxLayout(self.leiste_weit)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(14)
+        self.h_weit = {}
+        for s, n, _g, tipp in RUMPF_LEISTE:
+            c = QCheckBox(n)
+            c.setChecked(True)
+            c.setToolTip(tipp)
+            c.toggled.connect(self._sicht_modell)
+            self.h_weit[s] = c
+            h.addWidget(c)
+        h.addStretch(1)
+        self.leiste_weit.hide()
+        v.addWidget(self.leiste_weit)
         # ---- 3D
         self.ansicht = Ansicht3D()
         self.ansicht.Rb = self.fall.basis.Rb
@@ -709,7 +783,7 @@ class Hauptfenster(QMainWindow):
         k = Karte("Anzeige", True, True)
         self.r_sicht = {}
         for s, n, w in (("schaedel", "Schädel", 100), ("mandibula", "Unterkieferknochen", 100),
-                        ("muskel", "Kaumuskeln", 100), ("schiene", "Schiene", 72)):
+                        ("muskel", "Muskeln", 100), ("schiene", "Schiene", 72)):
             l, r = self._regler(n, 0, 100, w, lambda x: "aus" if x == 0 else f"{x} %", "Deckkraft")
             r.valueChanged.connect(lambda x, s=s: self._sicht(s, x / 100))
             self.r_sicht[s] = r
@@ -719,11 +793,12 @@ class Hauptfenster(QMainWindow):
         r.valueChanged.connect(o.setValue)
         o.valueChanged.connect(r.setValue)
         o.valueChanged.connect(lambda x: self.l_muskel_wert.setText("aus" if x == 0 else f"{x} %"))
+        o.valueChanged.connect(self._sicht_modell)
         self.h_kontakt = QCheckBox("Kontaktfolie auf den Zähnen (rot = Druck)")
         self.h_kontakt.setChecked(True)
         self.h_kontakt.toggled.connect(self._kontakt_an)
         self.h_boden = QCheckBox("Mundboden- und Öffnermuskeln")
-        self.h_boden.toggled.connect(lambda an: self._sicht("mundboden", 1.0 if an else 0.0))
+        self.h_boden.toggled.connect(self._sicht_modell)
         self.h_werte = QCheckBox("Messwerte im Bild")
         self.h_werte.setChecked(True)
         self.h_werte.toggled.connect(lambda: self._zeichnen(True))
@@ -732,7 +807,10 @@ class Hauptfenster(QMainWindow):
         self.h_sockel = QCheckBox("Sockel der Gipsmodelle ausblenden")
         self.h_sockel.setChecked(True)
         self.h_sockel.toggled.connect(self._sockel)
-        for w in (self.h_kontakt, self.h_boden, self.h_werte, self.h_geist, self.h_sockel):
+        self.h_namen = QCheckBox("Namen unter dem Mauszeiger zeigen")
+        self.h_namen.setChecked(True)
+        self.h_namen.toggled.connect(lambda an: setattr(self.ansicht, "benennen", an))
+        for w in (self.h_kontakt, self.h_boden, self.h_werte, self.h_namen, self.h_geist, self.h_sockel):
             k.inhalt.addWidget(w)
         self.karten_biss = [erg, mus, gel, kon]
         return self._spalte(330, [self.karten_last, erg, self.karte_version, mus, gel, kon, k])
@@ -1011,7 +1089,57 @@ class Hauptfenster(QMainWindow):
         if text:
             self._melde(text)
 
+    def zeige_modell(self, weit, sofort=False):
+        """Zwischen dem reinen Kopf und dem erweiterten Modell (bis Mitte Brustkorb) wechseln."""
+        self.modell_knopf[1 if weit else 0].setChecked(True)
+        if weit == self.ansicht.weit:
+            return
+        if weit and self.fall.rumpf is None:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self.fall.rumpf = Rumpf.laden()
+                if self.ansicht.objekte:
+                    self.ansicht.ersetze(set(), rumpf_objekte(self.fall))
+            finally:
+                QApplication.restoreOverrideCursor()
+        self.leiste_weit.setVisible(weit)
+        self.h_boden.setEnabled(not weit)
+        last = self.prog.checkedButton().property("k") == "ueberlastung"
+        if last:                                                         # eigener Blick, nur den gemerkten anpassen
+            self.ansicht.weit = weit
+            self._kam_vorher = None
+        else:
+            self.ansicht.modell(weit, sofort)
+        self._sicht_modell()
+
+    def _modell_umschalten(self):
+        if self.seiten.currentIndex() == 0:
+            self.zeige_modell(not self.ansicht.weit)
+
+    def _sicht_modell(self, *_):
+        """Welche Muskelgruppen und Knochen je nach Modell zu sehen sind."""
+        weit, s, m = self.ansicht.weit, self.ansicht.sicht, self.r_muskel.value() / 100
+        for k, _n, gruppen, _t in RUMPF_LEISTE:
+            for g in gruppen:
+                s[g] = (1.0 if g == "rumpf" else m) if weit and self.h_weit[k].isChecked() else 0.0
+        if not weit:
+            s["mundboden"] = 1.0 if self.h_boden.isChecked() else 0.0
+        if self.bew is not None:
+            self._zeichnen(True)
+        self.ansicht.update()
+
+    def _zungenbein(self, z):
+        """Anspannung der Zungenbeinmuskeln (nur im erweiterten Modell berechnet, sonst 0)."""
+        if self.fall.rumpf is None or not self.ansicht.weit:
+            return np.zeros(2 * len(ZUNGENBEIN))
+        merk = self.__dict__.get("_zb")
+        if merk is None or merk[0] is not self.fall.k:
+            merk = self._zb = self.fall.k, ZungenbeinKraft(self.fall.rumpf, self.fall.k, self.fall.anat.skala)
+        return merk[1].anspannung(z.kraft)
+
     def _objekte_setzen(self, objekte):
+        if self.fall.rumpf is not None and not any(o.name.startswith("rumpf_") for o in objekte):
+            objekte = objekte + rumpf_objekte(self.fall)                 # Modell wurde während der Berechnung gewechselt
         self._form_gezeigt = self.fall.schiene_form()
         self.ansicht.zentrum = self.fall.anat.kondylen.mean(0)
         self.ansicht.schiene_kiefer = self.fall.schiene_kiefer
@@ -1413,12 +1541,16 @@ class Hauptfenster(QMainWindow):
         for k in self.karten_biss:
             k.setVisible(not an)
         self.c_farbe.setEnabled(not an)
+        for s, c in self.h_weit.items():                                 # hier zählen nur Gelenke und Kaumuskeln
+            c.setEnabled(s == "skelett" or not an)
         if an:
             self._kam_vorher = self.ansicht.kam.vektor()
             self.ansicht.blick("last", True)
         elif getattr(self, "_kam_vorher", None) is not None:
             self.ansicht.nur_uk = False
             self.ansicht.kam.setzen(self._kam_vorher)
+        elif not an:
+            self.ansicht.blick("schraeg", True)                          # Modell wurde in dieser Ansicht gewechselt
 
     def _last_zeigen(self):
         """Tabelle und Text der Überlastung füllen."""
@@ -1465,11 +1597,13 @@ class Hauptfenster(QMainWindow):
         regler = {g: r.value() / 100 for g, r in self.r_sicht.items() if g != "schiene"}
         sicht = {g: a * regler.get(g, 1.0) for g, a in SICHT_LAST.items()}
         sicht["schiene"] = self.r_sicht["schiene"].value() / 100
+        if self.ansicht.weit and self.h_weit["skelett"].isChecked():
+            sicht["rumpf"] = 0.22
         for vn in (["ohne", "mit"] if var == "geteilt" else [var]):
             z = self.bew.zustand("ueberlastung", self.zeit, vn)
             u = v.ueberlastung(vn)
             L = Lage.aus(z.lage)
-            n = len(k.muskeln)
+            n = len(k.muskeln) + 2 * len(ZUNGENBEIN)
             for seite, kurz, lang in ((0, "R", "RECHTE SEITE"), (1, "L", "LINKE SEITE")):
                 farben = np.tile([0.44, 0.33, 0.34], (n, 1))
                 deck, glut, liste = np.zeros(n), np.zeros(n), []
@@ -1499,6 +1633,7 @@ class Hauptfenster(QMainWindow):
                         liste.append((None, "Nichts überlastet", T.TEAL))
                 lam = z.laenge / k.l_ruhe
                 bauch = 1.7 * z.akt * k.schliesser + (1 / np.sqrt(np.maximum(lam, 0.5)) - 1) * 7.0
+                bauch = np.append(bauch, np.zeros(2 * len(ZUNGENBEIN)))
                 titel = lang + {"ohne": " · OHNE SCHIENE", "mit": " · MIT SCHIENE"}[vn]
                 bilder.append(Bild(z, farben, bauch, titel, [], spiegeln=seite == 1, sicht=sicht, deckung=deck,
                                    glut=glut, gelenk=gelenk, liste=liste))
@@ -1532,17 +1667,18 @@ class Hauptfenster(QMainWindow):
         """Muskelfarben + Legende je nach gewählter Darstellung."""
         art = self.c_farbe.currentData()
         b = self.bew
-        d = b.veraenderung()
+        zb = self._zungenbein(z)                                         # Muskeln hinter den Kaumuskeln
+        d = np.append(b.veraenderung(), 0 * zb)
         grenze = max(0.05, np.ceil(np.abs(d).max() * 20 - 1e-6) / 20)
         delta = verlauf(0.5 + 0.5 * d / grenze, UNTERSCHIED)
-        spann = verlauf(b.anspannung(z) / SPANN_MAX, SPANNUNG)
+        spann = verlauf(np.append(b.anspannung(z), zb) / SPANN_MAX, SPANNUNG)
         leg_s = ("Anspannung", [(tuple(verlauf(x, SPANNUNG)), t) for x, t in
                                 ((0, "0 %"), (.3, None), (.6, None), (.85, None), (1, f"{SPANN_MAX * 100:.0f} %"))])
         g = f"{grenze * 100:.0f} %"
         leg_d = ("Kraft mit Schiene", [(tuple(verlauf(x, UNTERSCHIED)), t) for x, t in
                                        ((0, "−" + g), (.5, "gleich"), (1, "+" + g))])
         if art == "dehnung":
-            f = verlauf(0.5 + 0.5 * b.dehnung(z) / DEHN_MAX, UNTERSCHIED)
+            f = verlauf(0.5 + 0.5 * np.append(b.dehnung(z), 0 * zb) / DEHN_MAX, UNTERSCHIED)
             return f, ("Länge des Muskels", [(tuple(verlauf(x, UNTERSCHIED)), t) for x, t in
                                              ((0, "−15 %"), (.5, "wie im Biss"), (1, "+15 %"))])
         if art == "delta":
@@ -1581,11 +1717,13 @@ class Hauptfenster(QMainWindow):
             f, leg = self._farbwerte(z, vn)
             lam = z.laenge / k.l_ruhe
             bauch = 1.7 * z.akt * k.schliesser + (1 / np.sqrt(np.maximum(lam, 0.5)) - 1) * 7.0
+            zb = self._zungenbein(z)
+            bauch = np.append(bauch, 0 * zb)
             marken = []
             if self.h_werte.isChecked():
                 marken = self._marken(z, prog)
             titel = {"ohne": "OHNE SCHIENE", "mit": "MIT SCHIENE"}[vn] if prog != "einsetzen" else ""
-            bilder.append(Bild(z, f, bauch, titel, marken))
+            bilder.append(Bild(z, f, bauch, titel, marken, spannung=np.append(self.bew.anspannung(z), zb)))
         self.ansicht.bilder = bilder
         self.ansicht.legende = leg
         self.ansicht.update()
@@ -1740,7 +1878,7 @@ class Hauptfenster(QMainWindow):
         m.setTextFormat(Qt.RichText)
         m.setText(f"<b>{APP_NAME}</b> · Version {__version__}<br><br>"
                   "Maus: links drehen · rechts verschieben · Rad zoomen · Doppelklick zurück<br>"
-                  "Leertaste: Animation anhalten/abspielen · M: Muskeln aus/ein · Strg+S: Bild speichern<br><br>"
+                  "Leertaste: Animation anhalten/abspielen · M: Muskeln aus/ein · E: Kopf/Erweitert · Strg+S: Bild speichern<br><br>"
                   "Schiene schleifen: links arbeiten · rechts drehen · Mitte oder Umschalt verschieben · Strg+Rad: "
                   "Werkzeuggröße · Strg+Z / Strg+Y: rückgängig / wiederholen")
         m.setInformativeText(

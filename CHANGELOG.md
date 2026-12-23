@@ -1,5 +1,15 @@
 # Änderungen
 
+## 1.4.0
+- Neues erweitertes Modell: Halswirbelsäule und obere Brustwirbel, sechs Rippenpaare, Brustbein, Schlüsselbeine und
+  Schulterblätter. Umschalten zwischen „Kopf“ und „Erweitert“ über der 3D-Ansicht oder mit Taste E
+- Alle weiteren Muskeln mit Verbindung zum Kiefer: Platysma, Genioglossus, oberer Schlundschnürer, zehn Gesichtsmuskeln und
+  fünf Zungenbeinmuskeln. Sie bewegen sich mit dem Unterkiefer und lassen sich gruppenweise ausblenden
+- Anspannung der Zungenbeinmuskeln beim Öffnen wird aus dem Kräftegleichgewicht am Zungenbein berechnet
+- Name, Verlauf und Anspannung eines Teils erscheinen unter dem Mauszeiger
+- STL-Export: Speicherort und Dateiname frei eintippen oder einfügen, neue Ordner werden angelegt, letzter Ort wird gemerkt
+- Hinterer Bauch des Digastricus zeigt jetzt dieselbe Anspannung wie der vordere
+
 ## 1.3.0
 - Neuer Bereich „Schiene schleifen“: Schiene virtuell abschleifen, plan schleifen, glätten und Material zurückholen, mit
   Mindestdicke, Schutz der Zahnseite und Rückgängig

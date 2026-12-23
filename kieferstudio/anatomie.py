@@ -19,11 +19,12 @@ def datenordner():
 
 
 class Teil:
-    __slots__ = ("name", "gruppe", "V", "F", "N", "ao", "w", "p")
+    __slots__ = ("name", "gruppe", "V", "F", "N", "ao", "w", "p", "titel", "info")
 
     def __init__(self, name, gruppe, V, F, N, ao, w=None, p=None):
         self.name, self.gruppe, self.V, self.F, self.N = name, gruppe, V, F, N
         self.ao, self.w, self.p = ao, w, p
+        self.titel, self.info = benennung(name)
 
 
 # Höchstkräfte in N je Seite, wie in Kiefermodellen üblich (Tabelle 3 in doi:10.1155/2020/2810763).
@@ -44,6 +45,39 @@ MUSKELN = [
     ("mylohyoid", "Mylohyoideus", 20.0, False, "mylohyoid", 0),
 ]
 SEITEN = ("R", "L")
+SEITENNAME = {"R": "rechts", "L": "links"}
+KNOCHENNAME = {
+    "s52735": "Hinterhauptbein", "s52734": "Stirnbein", "s52736": "Keilbein", "s52740": "Siebbein", "s9710": "Pflugscharbein",
+    "s52738": "Schläfenbein, rechts", "s52739": "Schläfenbein, links", "s52788": "Scheitelbein, rechts",
+    "s52789": "Scheitelbein, links", "s52892": "Jochbein, rechts", "s52893": "Jochbein, links",
+    "s53645": "Tränenbein, rechts", "s53646": "Tränenbein, links", "s53647": "Nasenbein, rechts",
+    "s53648": "Nasenbein, links", "s53649": "Oberkiefer, rechts", "s53650": "Oberkiefer, links",
+    "s53655": "Gaumenbein, rechts", "s53656": "Gaumenbein, links", "s54737": "Untere Nasenmuschel, rechts",
+    "s54738": "Untere Nasenmuschel, links", "mandibula": "Unterkiefer", "hyoid": "Zungenbein",
+    "gum_o": "Zahnfleisch, Oberkiefer", "gum_u": "Zahnfleisch, Unterkiefer"}
+MUSKELNAME = {
+    "masseter_o": ("Masseter, oberflächlich", "Jochbogen → Kieferwinkel"),
+    "masseter_t": ("Masseter, tief", "Jochbogen → aufsteigender Unterkieferast"),
+    "temporalis": ("Temporalis", "Schläfe → Kronenfortsatz des Unterkiefers"),
+    "pteryg_med": ("Pterygoideus medialis", "Keilbein, Oberkiefer → Kieferwinkel innen"),
+    "pteryg_lat_u": ("Pterygoideus lateralis, unten", "Keilbein → Gelenkfortsatz des Unterkiefers"),
+    "pteryg_lat_o": ("Pterygoideus lateralis, oben", "Keilbein → Gelenkscheibe und Gelenkfortsatz"),
+    "digast_v": ("Digastricus, vorderer Bauch", "Unterkiefer (Kinn innen) → Zungenbein"),
+    "digast_h": ("Digastricus, hinterer Bauch", "Schläfenbein → Zungenbein"),
+    "mylohyoid": ("Mylohyoideus", "Unterkiefer innen → Zungenbein"),
+    "geniohyoid": ("Geniohyoideus", "Unterkiefer (Kinn innen) → Zungenbein")}
+
+
+def benennung(name):
+    """(Titel, Verlauf) eines Teils für die Anzeige unter dem Mauszeiger."""
+    if name in KNOCHENNAME:
+        return KNOCHENNAME[name], ""
+    if name[0] == "z" and name[1:].isdigit():
+        return f"Zahn {name[1:]}", ""
+    if name.startswith("m_") and name[2:-2] in MUSKELNAME:
+        n, info = MUSKELNAME[name[2:-2]]
+        return f"{n}, {SEITENNAME[name[-1]]}", info
+    return "", ""
 
 
 def muskel_index(schluessel, seite):
@@ -61,6 +95,7 @@ class Anatomie:
         self.kondylen = kondylen
         self.inzisal = inzisal
         self.skala = skala
+        self.versatz = (None, None)                     # Anpassung an die Scans (Oberkiefer, Unterkiefer)
 
     @classmethod
     def laden(cls, pfad=None):
@@ -125,7 +160,9 @@ class Anatomie:
                 N = eckpunkt_normalen(V, t.F)
             teile.append(Teil(t.name, t.gruppe, V, t.F, N, t.ao, t.w, t.p))
         linien = {k: v * skala for k, v in self.linien.items()}
-        return Anatomie(teile, linien, self.Rb, self.kondylen * skala, self.inzisal * skala, skala)
+        neu = Anatomie(teile, linien, self.Rb, self.kondylen * skala, self.inzisal * skala, skala)
+        neu.versatz = (versatz_ok, versatz_uk)
+        return neu
 
     @staticmethod
     def _nah(V, Z):

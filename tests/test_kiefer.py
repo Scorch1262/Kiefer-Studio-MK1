@@ -9,8 +9,9 @@ import numpy as np
 
 WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, WURZEL)
-from kieferstudio import bogen, netz, platzierung as pl, schleifen  # noqa: E402
+from kieferstudio import bogen, export, netz, platzierung as pl, rumpf, schleifen  # noqa: E402
 from kieferstudio.anatomie import Anatomie                          # noqa: E402
+from kieferstudio.bewegung import Bewegung                           # noqa: E402
 from kieferstudio.fall import Fall                                   # noqa: E402
 from kieferstudio.mechanik import Lage, drehmatrix, drehvektor       # noqa: E402
 
@@ -384,6 +385,138 @@ class SchleifTest(unittest.TestCase):
         s = schleifen.querschnitt(k.V.astype(float), k.F, k.V[self.i].astype(float), self.f.bogenrichtung(k.V[self.i]))
         self.assertGreater(len(s), 50)
         self.assertLess(np.abs((s.reshape(-1, 3) - k.V[self.i]) @ self.f.bogenrichtung(k.V[self.i])).max(), 1e-3)
+
+
+class RumpfTest(unittest.TestCase):
+    """Erweitertes Modell: Wirbelsäule, Brustkorb und alle Muskeln am Kiefer."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.anat = Anatomie.laden()
+        cls.r = rumpf.Rumpf.laden()
+        cls.teil = {t.name: t for t in cls.r.teile}
+        cls.k = cls.anat.kiefer()
+
+    @staticmethod
+    def baum(*teile):
+        return schleifen.cKDTree(np.vstack([netz.flaechenpunkte(t.V, t.F, 0.8)[0] for t in teile]))
+
+    def test_skelett_vollstaendig(self):
+        """C1 bis T6 lückenlos übereinander, sechs Rippenpaare bis zum Brustbein, passend unter dem Schädel."""
+        wirbel = [self.teil[f"C{i}"] for i in range(1, 8)] + [self.teil[f"T{i}"] for i in range(1, 7)]
+        for a, b in zip(wirbel, wirbel[1:]):
+            self.assertLess(self.baum(a).query(b.V)[0].min(), 2.5, (a.titel, b.titel))
+            self.assertGreater(a.V[:, 2].mean(), b.V[:, 2].mean())
+        hinterhaupt = next(t for t in self.anat.teile if t.name == "s52735")
+        self.assertLess(self.baum(hinterhaupt).query(self.teil["C1"].V)[0].min(), 2.5)
+        brustbein = self.baum(self.teil["manubrium"], self.teil["sternum"], self.teil["xiphoid"])
+        for i in range(1, 7):
+            for s in "RL":
+                rippe, knorpel = self.teil[f"rippe{i}_{s}"], self.teil[f"rk{i}_{s}"]
+                self.assertLess(self.baum(rippe).query(self.teil[f"T{i}"].V)[0].min(), 2.5, rippe.titel)
+                self.assertLess(self.baum(rippe).query(knorpel.V)[0].min(), 2.5, knorpel.titel)
+                self.assertLess(brustbein.query(knorpel.V)[0].min(), 3.5, knorpel.titel)
+
+    def test_muskeln_haengen_am_kiefer(self):
+        """Jeder zusätzliche Muskel setzt am Ober- oder Unterkiefer an oder ist über das Zungenbein mit ihm verbunden."""
+        kiefer = self.baum(*[t for t in self.anat.teile if t.name in ("mandibula", "s53649", "s53650")])
+        zungenbein = self.baum(self.teil["zungenbein"], self.teil["schildknorpel"])
+        muskeln = [t for t in self.r.teile if t.w is not None]
+        self.assertEqual(len(muskeln), 37)
+        for t in muskeln:
+            b = zungenbein if t.gruppe == "hals" else kiefer
+            self.assertLess(b.query(t.V)[0].min(), 2.5, t.titel)
+            self.assertTrue(t.titel and t.info)
+
+    def test_muskeln_gehen_beim_oeffnen_mit(self):
+        """Ansätze am Unterkiefer bleiben dort, der Rest der Muskeln bleibt am Schädel, am Hals und am Zungenbein."""
+        M = self.k.oeffnung(35.0).matrix(self.k.zentrum)
+        uk = next(t for t in self.anat.teile if t.name == "mandibula")
+        P = netz.flaechenpunkte(uk.V, uk.F, 0.8)[0]
+        zu, auf = schleifen.cKDTree(P), schleifen.cKDTree(P @ M[:3, :3].T + M[:3, 3])
+        for n in ("platysma_R", "genioglossus_L", "constrictor_R", "buccinator_L", "mentalis_R", "dli_L", "dao_R"):
+            t = self.teil[n]
+            w = t.w[:, None]
+            V = t.V * (1 - w) + (t.V @ M[:3, :3].T + M[:3, 3]) * w
+            nah = zu.query(t.V)[0] < 1.0
+            self.assertGreater(nah.sum(), 5, n)
+            self.assertLess(np.median(auf.query(V[nah])[0]), 2.0, n)
+        for t in self.r.teile:
+            if t.gruppe == "hals":
+                self.assertEqual(t.w.max(), 0, t.titel)
+
+    def test_zungenbein_im_gleichgewicht(self):
+        z = rumpf.ZungenbeinKraft(self.r, self.k, 1.0)
+        f = Fall(self.anat)
+        b = Bewegung(f.anat.kiefer(), f.simulieren(mit_knirschen=False))
+        auf = b.zustand("oeffnen", 1.9, "ohne")
+        a = z.anspannung(auf.kraft)
+        self.assertTrue((a >= 0).all() and (a <= 1).all())
+        self.assertGreater(a.max(), 0.2)
+        np.testing.assert_array_equal(a[::2], a[1::2])
+        x = np.array([a[2 * rumpf.ZUNGENBEIN.index(n)] for n in z.unbekannt])
+        last = z.last(auf.kraft)
+        self.assertGreater(last[1], 5)
+        self.assertLess(abs(z.A[1] @ x + last[1]), 0.05 * last[1])       # senkrecht voll gehalten
+        zu = b.zustand("pressen", 1.3, "ohne")
+        self.assertLess(z.anspannung(zu.kraft).max(), 0.02)              # beim Zubeißen ziehen die Öffner nicht
+
+    def test_gesichtsmuskeln_liegen_auf_dem_scan(self):
+        f = Fall(self.anat)
+        f.setze_scan("ok", lade("Beispiel_Gips_Oberkiefer"))
+        f.setze_scan("uk", lade("Beispiel_Gips_Unterkiefer"))
+        f.scans_platzieren()
+        scan = np.vstack([f.anzeigenetz(k)[0].bewegt(f.matrix(k)).V for k in ("ok", "uk")])
+
+        def verdeckt(teile):
+            """Anteil der Scanpunkte vor dem Buccinator (von der Mitte aus gesehen)."""
+            m = np.array([0.0, 24.0 * f.anat.skala])
+            V = np.vstack([t.V for t in teile if t.name.startswith("buccinator")])
+            pol = lambda P: np.stack([np.arctan2(P[:, 0], P[:, 1] - m[1]) * 25, P[:, 2]], 1)      # noqa: E731
+            d, j = schleifen.cKDTree(pol(V)).query(pol(scan))
+            r = lambda P: np.linalg.norm(P[:, :2] - m, axis=1)                                   # noqa: E731
+            n = d < 0.8
+            return np.mean(r(scan)[n] > r(V)[j[n]] + 2.5)
+        ohne, mit = f.anat, self.r.angepasst(f.anat, scan)
+        self.assertGreater(verdeckt(self.r.angepasst(ohne)), 2 * verdeckt(mit))
+        self.assertLess(verdeckt(mit), 0.02)
+        a, b = self.teil["C5"].V * f.anat.skala, next(t for t in mit if t.name == "C5").V
+        np.testing.assert_allclose(a, b, atol=1e-3)
+
+    def test_namen(self):
+        for t in self.anat.teile + self.r.teile:
+            self.assertTrue(t.titel, t.name)
+
+
+class SpeicherortTest(unittest.TestCase):
+    """Von Hand eingegebene Pfade beim STL-Export."""
+
+    def test_pfad_lesen(self):
+        with tempfile.TemporaryDirectory() as o:
+            self.assertEqual(export.pfad_lesen(f'  "{o}" '), os.path.normpath(o))
+            os.environ["KIEFER_TEST"] = o
+            v = "%KIEFER_TEST%" if os.name == "nt" else "$KIEFER_TEST"
+            self.assertEqual(export.pfad_lesen(os.path.join(v, "a")), os.path.join(os.path.normpath(o), "a"))
+        self.assertEqual(export.pfad_lesen("~"), os.path.normpath(os.path.expanduser("~")))
+        self.assertEqual(export.pfad_lesen("  "), "")
+
+    def test_ordner_pruefen(self):
+        with tempfile.TemporaryDirectory() as o:
+            self.assertEqual(export.ordner_pruefen(o), ("", ""))
+            fehler, hinweis = export.ordner_pruefen(os.path.join(o, "neu", "tief"))
+            self.assertEqual(fehler, "")
+            self.assertIn("neu angelegt", hinweis)
+            p = os.path.join(o, "datei")
+            open(p, "w").close()
+            self.assertIn("Datei", export.ordner_pruefen(p)[0])
+        self.assertTrue(export.ordner_pruefen("")[0])
+        self.assertTrue(export.ordner_pruefen("nur ein Name")[0])
+
+    def test_name_pruefen(self):
+        for n in ("Version 1", "Schiene_äöü", "v1.2"):
+            self.assertEqual(export.name_pruefen(n), "", n)
+        for n in ("", "a:b", "a/b", "CON", "nul.x", "Punkt.", 'x"y'):
+            self.assertTrue(export.name_pruefen(n), n)
 
 
 class GipsTest(unittest.TestCase):

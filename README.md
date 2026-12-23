@@ -1,9 +1,10 @@
-# Kiefer-Studio-MK1 · v1.3.0
+# Kiefer-Studio-MK1 · v1.4.0
 
 Lokales Windows-Programm (eine einzelne exe, keine Web-App), das 3D-Scans von Ober- und Unterkiefer
 automatisch in einen menschlichen Schädel setzt, eine Knirschschiene einfügt und sichtbar macht, wie
 sich dadurch Unterkiefer, Kiefergelenke und Kaumuskeln verändern. Die Schiene lässt sich virtuell abschleifen, in
-mehreren Versionen ausprobieren und wieder als STL speichern. Alles läuft offline, es werden keine Daten übertragen.
+mehreren Versionen ausprobieren und wieder als STL speichern. Das Modell zeigt wahlweise nur den Kopf oder das Skelett bis
+zur Mitte des Brustkorbs mit allen Muskeln am Kiefer. Alles läuft offline, es werden keine Daten übertragen.
 
 ![Übersicht](docs/uebersicht.png)
 
@@ -14,6 +15,12 @@ mehreren Versionen ausprobieren und wieder als STL speichern. Alles läuft offli
 | Ohne / mit Schiene nebeneinander | Veränderung der Muskelkraft |
 |---|---|
 | ![Vergleich](docs/vergleich.png) | ![Muskeln](docs/muskeln.png) |
+
+**Erweitertes Modell:** Wirbelsäule und Brustkorb bis zur Mitte, dazu alle Muskeln mit Verbindung zum Kiefer
+
+| Kopf bis Brustkorb | Muskeln beim Öffnen (Platysma ausgeblendet) |
+|---|---|
+| ![Erweitertes Modell](docs/erweitert.png) | ![Kiefermuskeln](docs/kiefermuskeln.png) |
 
 **Schiene schleifen:** Versionen anlegen, mit dem Original überlagern, Abtrag in Millimetern messen
 
@@ -48,6 +55,23 @@ Zum Ausprobieren gibt es den Knopf **Beispiel** (künstliche Scans, keine Patien
 mit gleichmäßigem Biss, mit einem zu hohen Zahn oben links, der eine deutliche Überlastung auslöst, und als zwei einzeln
 gescannte Gipsmodelle mit Sockel.
 
+### Kopf oder erweitertes Modell
+
+Über der 3D-Ansicht schaltet **Kopf | Erweitert** (Taste **E**) um. „Kopf“ zeigt Schädel und Kaumuskeln wie bisher.
+„Erweitert“ ergänzt Hals- und Brustwirbel (C1 bis T6), sechs Rippenpaare, Brustbein, Schlüsselbeine und Schulterblätter sowie
+die übrigen Muskeln am Kiefer. Darunter lässt sich jede Gruppe einzeln ausblenden:
+
+| Schalter | Muskeln |
+|---|---|
+| (Regler „Muskeln“) | Masseter, Temporalis, Pterygoideus medialis und lateralis; der Regler gilt für alle Muskeln im Bild |
+| Mundboden | Digastricus, Mylohyoideus, Geniohyoideus, Genioglossus, Constrictor pharyngis superior, Raphe pterygomandibularis |
+| Zungenbein | Stylohyoideus, Sternohyoideus, Omohyoideus, Sternothyroideus, Thyrohyoideus – nicht direkt am Kiefer, aber über Zungenbein und Mundboden mit ihm verbunden |
+| Platysma | Hautmuskel vom Unterkiefer bis zum Schlüsselbein |
+| Gesicht | am Unterkiefer: Mentalis, Depressor labii inferioris, Depressor anguli oris; an beiden Kiefern: Buccinator, Orbicularis oris; am Oberkiefer: Levator anguli oris, Levator labii superioris, Levator labii superioris alaeque nasi, Nasalis, Depressor septi nasi |
+
+Zeigt die Maus auf ein Teil, erscheinen Name, Verlauf und – wo berechnet – die Anspannung. Abschalten lässt sich das unter
+**Anzeige**.
+
 ### Gipsmodelle
 
 Scans von Gipsabdrücken einfach wie andere Scans laden. Für Lage, Größe und Biss zählen nur die Zahnkronen; Sockel, Gaumen
@@ -76,7 +100,9 @@ Strich darauf legt von selbst „Version 1“ an.
 5. **Messen:** Unter dem Mauszeiger steht immer, wie viel mm dort abzuschleifen sind und wie dick das Material danach ist.
    Mit *Messen* angeklickte Stellen kommen mit Zahnnummer in die Tabelle, *Größte Stellen* trägt die tiefsten ein. Dazu gibt
    es einen Querschnitt. Messpunkte gelten für alle Versionen; **Werte speichern** schreibt sie als CSV.
-6. **Als STL speichern:** eine Version oder alle auf einmal, im Koordinatensystem der Originaldatei, in mm.
+6. **Als STL speichern:** eine Version oder alle auf einmal, im Koordinatensystem der Originaldatei, in mm. Speicherort und
+   Dateiname lassen sich eintippen, einfügen oder über *Durchsuchen* wählen, auch Netzlaufwerke (`\\Rechner\Freigabe`) und
+   vollständige Pfade mit Dateinamen. Fehlende Ordner werden angelegt, der letzte Speicherort bleibt gemerkt.
 
 Schutz: *Mindestdicke* verhindert zu dünne Stellen, *Zahnseite schützen* lässt die Innenseite unverändert.
 
@@ -107,12 +133,14 @@ stehen alle Werte als Tabelle, dazu wo die Zähne zuerst auftreffen. **Vergleich
 | Mausrad | Zoomen |
 | Doppelklick | Zurück zur Schrägansicht |
 | Leertaste | Animation anhalten / abspielen |
-| Regler „Muskeln sichtbar“ über dem Bild | Muskeln durchscheinend bis unsichtbar |
+| Regler „Muskeln“ über dem Bild | Muskeln durchscheinend bis unsichtbar |
 | M | Muskeln aus / ein |
+| E | zwischen Kopf und erweitertem Modell wechseln |
 | Strg + S | Bild speichern |
 
 **Muskelfarbe:** *Anspannung* zeigt die momentane Kraft, *Dehnung* die Länge gegenüber dem Schlussbiss,
-*Veränderung* den Unterschied mit Schiene zu ohne Schiene. Alle Werte lassen sich als CSV für Excel speichern.
+*Veränderung* den Unterschied mit Schiene zu ohne Schiene. Matt rosa gezeichnete Muskeln (Gesicht, Platysma, Zunge,
+Schlund) bewegen sich mit, ihre Kraft wird aber nicht berechnet. Alle Werte lassen sich als CSV für Excel speichern.
 
 **Biss:** Liegen beide Scans in den Dateien schon im Schlussbiss zueinander (üblich beim Export aus dem
 Mundscanner), wird dieser Biss übernommen. Sonst sucht das Programm die beste Verzahnung. Kontakt- und
@@ -155,6 +183,9 @@ eine langsamere Software-Darstellung an (`Kiefer-Studio-MK1.exe --software`).
 - **Muskeln:** Elf Muskelanteile je Seite mit Kraft-Längen-Kurve (Thelen 2003). Die größte Kraft liegt bei rund
   17 mm Öffnung. Die Beißkraft verteilt sich zur Hälfte nach Wirksamkeit, zur Hälfte gleichmäßig auf die Schließmuskeln.
 
+- **Zungenbeinmuskeln:** Beim Öffnen ziehen die Mundöffner genauso stark am Zungenbein wie am Unterkiefer. Berechnet wird, wie
+  stark die fünf Muskeln gegenhalten müssen, damit es stehen bleibt. Ihre Höchstkraft ist aus dem Querschnitt im Modell
+  geschätzt (40 N/cm²). Auf Biss, Gelenke und Kaumuskeln hat das keinen Einfluss.
 - **Überlastung:** Beim lockeren Biss wird die Muskelaktivierung mit der kleinsten Summe aus Muskelanstrengung und
   Gelenklast gesucht (die Schließmuskeln ziehen dabei ähnlich stark mit). Dieselbe Rechnung läuft für einen Vergleichsbiss, bei
   dem alle Seitenzähne rechts und links gleichmäßig tragen. Angezeigt wird der Unterschied in Prozent.
@@ -168,6 +199,7 @@ eine langsamere Software-Darstellung an (`Kiefer-Studio-MK1.exe --software`).
 - „Überlastet“ heißt hier: mehr als im gleichmäßigen Vergleichsbiss des Modells. Ob ein Muskel oder Gelenk wirklich
   Beschwerden macht, lässt sich daraus nicht ableiten.
 - Der eigene Schädel, die Lage der Gelenke und die Muskelgröße sind nicht bekannt.
+- Kopfhaltung, Halswirbelsäule und Schultern sind reine Anschauung: Sie stehen still und wirken nicht auf den Biss zurück.
 - Ob eine Version der Schiene besser ist, folgt aus den Werten nicht. Muskel- und Gelenkwerte reagieren schon auf ein bis zwei
   Zehntelmillimeter an einem Kontaktpunkt – so genau sind Scan und Biss selten.
 - Zahnnummern an Messpunkten gehören zum nächsten Zahn des Modells. Bei fehlenden oder verschobenen Zähnen können sie abweichen.
