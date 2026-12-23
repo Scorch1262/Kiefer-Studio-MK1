@@ -3,6 +3,7 @@ import os
 import sys
 import time
 
+import numpy as np
 from PIL import Image
 from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
 from PySide6.QtGui import QSurfaceFormat
@@ -57,6 +58,7 @@ def bild(name=None):
 
 os.makedirs(AUS, exist_ok=True)
 w = Hauptfenster()
+w.schliff_ordner = None                     # keine Versionen auf diesem Rechner ablegen
 w.resize(1560, 1000)
 w.show()
 fertig()
@@ -97,6 +99,63 @@ w.resize(1560, 1000)
 w.var_knopf["ohne"].click()
 bei(2.9)
 fenster("ueberlastung")
+# Bereich „Schiene schleifen“: zwei Versionen zur Schiene mit Frühkontakt
+w.zeige_bereich(1)
+fertig()
+b, S = w.werk, w.fall.schliff
+A = w.fall.schienenrahmen()
+B = S.k.V @ A.T
+flach = np.nonzero(~S.k.innen & (S.k.N @ A[2] > 0.85))[0]
+mx, y0 = 0.5 * (B[:, 0].min() + B[:, 0].max()), B[:, 1].min()
+
+
+def strich(werkzeug, orte, radius, tiefe):
+    a = b.ansicht
+    S.beginne(werkzeug, radius, tiefe, 1.0, True, A[2])
+    for x, y in orte:
+        j = flach[np.argmin((B[flach, 0] - x) ** 2 + (B[flach, 1] - y) ** 2)]
+        i = S.bewege(a.E[j], a.EN[j], a.E, a.EN)
+        if len(i):
+            S.k.normalen_an(a.E, a.EN, i)
+    S.beende()
+    a.version_neu()
+    b._form_geaendert()
+
+
+b.neu(False)
+for _ in range(3):                          # Frühkontakt schrittweise wegnehmen, wie mit Kontaktfolie
+    fertig()
+    b._kontakte_kuerzen()
+    w._nach_strich()
+fertig()
+S.aktiv.name = "Links entlastet"
+b.neu(True)
+strich("plan", [(mx + 24, y0 + y) for y in np.linspace(6, 24, 30)], 3.6, 0.55)
+strich("glaetten", [(mx + 24, y0 + y) for y in np.linspace(6, 24, 30)], 4.5, 0.3)
+S.aktiv.name = "Beide Seiten plan"
+b.aktualisieren()
+fertig()
+w._alle_versionen()
+fertig()
+b.stellen()
+b.c_modus.setCurrentIndex(2)
+b.ansicht.blick("kauflaeche", True)
+warte(500)
+fenster("schleifen")
+b.c_modus.setCurrentIndex(0)
+w._probieren()
+fertig()
+w.prog_knopf["pressen"].click()
+w.var_knopf["mit"].click()
+w.ansicht.blick("unten", True)
+w.r_sicht["schiene"].setValue(100)
+w.h_kontakt.setChecked(False)
+w.r_sicht["mandibula"].setValue(0)
+bei(1.3)
+fenster("versionen")
+for k, x in (("schiene", 72), ("mandibula", 100)):
+    w.r_sicht[k].setValue(x)
+w.h_kontakt.setChecked(True)
 w.beispiel(False)
 fertig()
 w.prog_knopf["einsetzen"].click()

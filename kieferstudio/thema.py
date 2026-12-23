@@ -47,6 +47,7 @@ QPushButton#haupt {{ background: {AMBER}; color: #14171C; border: 1px solid {AMB
 QPushButton#haupt:hover {{ background: #FFC873; }}
 QPushButton#haupt:disabled {{ background: {LINIE}; color: #6A7280; border-color: {LINIE}; }}
 QPushButton#chip {{ padding: 5px 7px; border-radius: 4px; }}
+QPushButton#bereich {{ padding: 6px 13px; font-weight: 600; }}
 QPushButton#mini {{ padding: 3px 8px; font-size: 8.5pt; }}
 QPushButton#klapp {{ background: transparent; border: none; text-align: left; padding: 2px 0; color: {GEDAEMPFT};
    font-size: 7.5pt; font-weight: 700; letter-spacing: 1.6px; }}
@@ -58,6 +59,17 @@ QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox::down-arrow {{ image: url({_pfeil()}); width: 9px; height: 6px; }}
 QComboBox QAbstractItemView {{ background: {KARTE2}; border: 1px solid {LINIE2}; outline: 0;
    selection-background-color: #3A3120; selection-color: {AMBER}; }}
+QListWidget, QTableWidget {{ background: {FELD}; border: 1px solid {LINIE2}; border-radius: 4px; outline: 0;
+   alternate-background-color: {KARTE}; gridline-color: {LINIE}; }}
+QListWidget::item {{ padding: 5px 7px; }}
+QListWidget::item:hover, QTableWidget::item:hover {{ background: {KARTE2}; }}
+QListWidget::item:selected, QTableWidget::item:selected {{ background: #3A3120; color: {AMBER}; }}
+QListWidget QLineEdit {{ background: {KARTE2}; border: 1px solid {TEAL}; padding: 1px 4px; }}
+QTableWidget::item {{ padding: 0 4px; }}
+QTableWidget {{ font-size: 8.5pt; }}
+QHeaderView, QTableCornerButton::section {{ background: {KARTE}; border: none; }}
+QHeaderView::section {{ background: {KARTE}; color: {GEDAEMPFT}; border: none; border-bottom: 1px solid {LINIE2};
+   padding: 3px 4px; font-size: 8pt; }}
 QCheckBox {{ spacing: 7px; }}
 QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {LINIE2}; border-radius: 3px; background: {FELD}; }}
 QCheckBox::indicator:checked {{ background: {TEAL}; border-color: {TEAL}; }}

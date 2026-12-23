@@ -12,6 +12,7 @@ from . import platzierung as pl
 from .anatomie import Anatomie, verformung
 from .mechanik import Hoehenkarte, Lage, drehmatrix, drehvektor
 from .netz import Netz, ausduennen, eckpunkt_normalen, flaechenpunkte, groesstes_stueck
+from .schleifen import Koerper, Schliff
 
 HAERTE = {"hart": 250.0, "mittel": 90.0, "weich": 30.0}     # N/mm³, Zahn-Schiene-Kontakt
 
@@ -40,6 +41,7 @@ class Vergleich:
     erreicht: bool = True
     locker: dict = field(default_factory=dict)      # lockeres Zubeißen: {'ref'|'ohne'|'mit': Ergebnis}
     locker_kraft: float = 0.0
+    rechts: float = 0.5                             # Anteil der Beißkraft rechts mit Schiene
 
     def ueberlastung(self, zustand):
         """Mehrbelastung gegenüber einem gleichmäßigen Biss mit derselben lockeren Kraft.
@@ -67,6 +69,7 @@ class Fall:
         self.schiene = None
         self.schiene_kiefer = "ok"
         self.schiene_rel = np.eye(4)                       # Lage der Schiene relativ zum Kiefer
+        self.schliff = None                                # geschliffene Versionen (Schliff), siehe schleifen.py
         self.anat = basis
         self.meldungen = []
         self.sockel_weg = True
@@ -520,11 +523,115 @@ class Fall:
 
     # ------------------------------------------------------------------ Schiene
     def setze_schiene(self, netz, kiefer=None):
+        if netz is not self.schiene:
+            self.schliff = None
         self.schiene = netz
         self.fein["schiene"][:] = 0
         self.guete["schiene"] = None
         if kiefer:
             self.schiene_kiefer = kiefer
+
+    @property
+    def version(self):
+        """Aktive geschliffene Version oder None (= Original)."""
+        return self.schliff.aktiv if self.schliff is not None else None
+
+    def schiene_form(self, v=...):
+        """Schiene in der Form der Version v (ohne Angabe: der aktiven). Dateikoordinaten."""
+        v = self.version if v is ... else v
+        if v is None or self.schiene is None:
+            return self.schiene
+        alt = v.__dict__.get("_netz")
+        if alt is None or alt[0] != v.rev:
+            v._netz = (v.rev, self.schliff.k.netz(v.d, v.name))
+        return v._netz[1]
+
+    def schliff_vorbereiten(self, melden=lambda x: None):
+        """Zerlegt die Schiene fein und misst ihre Dicke – Grundlage zum Schleifen (einige Sekunden)."""
+        if self.schiene is None:
+            return None
+        if self.schliff is None:
+            self.schliff = Schliff(Koerper(self.schiene, lambda x: melden(0.95 * x)))
+        self.zahnseite_merken()
+        melden(1.0)
+        return self.schliff
+
+    def zahnseite_merken(self):
+        """Welche Seite der Schiene liegt auf den Zähnen? (hängt vom Sitz ab)"""
+        k = self.schiene_kiefer
+        M = self.matrix("schiene")
+        if self.scan[k] is not None:
+            n = self.scan[k].bewegt(self.matrix(k))
+            fl = [(n.V, n.F)]
+        else:
+            fl = self.anat.zahnreihe(k)
+        P, N = [], []
+        for V, F in fl:
+            p, n = flaechenpunkte(V, F, 0.7)
+            p, n = ausduennen(p, n, 0.6)
+            P.append(p)
+            N.append(n)
+        P, N = np.vstack(P), np.vstack(N)
+        self.schliff.k.setze_zahnseite((P - M[:3, 3]) @ M[:3, :3], N @ M[:3, :3])
+
+    def schienenrahmen(self):
+        """Achsen des Bissrahmens in Dateikoordinaten der Schiene (Zeilen: rechts, vorn, zu den Gegenzähnen)."""
+        A = self.basis.Rb @ self.matrix("schiene")[:3, :3]
+        return A * np.array([[1], [1], [-1 if self.schiene_kiefer == "ok" else 1]])
+
+    def ort_name(self, punkt, normale):
+        """Beschreibt eine Stelle der Schiene, z. B. „Zahn 16 · Kaufläche“. Eingabe in Dateikoordinaten."""
+        M, Rb = self.matrix("schiene"), self.basis.Rb
+        p = Rb @ (M[:3, :3] @ np.asarray(punkt, float) + M[:3, 3])
+        n = self.schienenrahmen() @ np.asarray(normale, float)
+        zg = self.anat.gruppe("zahn_" + self.schiene_kiefer)
+        mitten = np.array([t.V.mean(0) for t in zg]) @ Rb.T
+        i = int(np.argmin(((mitten[:, :2] - p[:2]) ** 2).sum(1)))
+        nr = int(zg[i].name[1:])
+        if n[2] > 0.72:
+            seite = "Schneidekante" if nr % 10 <= 3 else "Kaufläche"
+        elif n[2] < -0.72:
+            seite = "Unterseite"
+        else:
+            # nach außen (Lippe/Wange) oder innen (Gaumen/Zunge)
+            weg = mitten[i, :2] - np.array([np.median(mitten[:, 0]), mitten[:, 1].min()])
+            seite = "außen" if n[:2] @ weg > 0 else "innen"
+        return f"Zahn {nr} · {seite}"
+
+    def bogenrichtung(self, punkt):
+        """Richtung des Zahnbogens an einer Stelle der Schiene (Dateikoordinaten) – für Querschnitte."""
+        M, Rb = self.matrix("schiene"), self.basis.Rb
+        p = (Rb @ (M[:3, :3] @ np.asarray(punkt, float) + M[:3, 3]))[:2]
+        zg = sorted(self.anat.gruppe("zahn_" + self.schiene_kiefer),
+                    key=lambda t: (1 if t.name[1] in "14" else -1) * (int(t.name[2]) - 0.5))
+        Z = (np.array([t.V.mean(0) for t in zg]) @ Rb.T)[:, :2]
+        i = int(np.argmin(((Z - p) ** 2).sum(1)))
+        d = Z[min(i + 1, len(Z) - 1)] - Z[max(i - 1, 0)]
+        d = np.array([*(d / np.linalg.norm(d)), 0.0])
+        d = M[:3, :3].T @ (Rb.T @ d)
+        return d / np.linalg.norm(d)
+
+    def gegenabstand(self, V, N, v, karten, locker=True):
+        """Abstand der Schiene (Punkte V, Normalen N in Dateikoordinaten) zu den Gegenzähnen im Biss (mm).
+
+        nan, wo nichts gegenüberliegt. Beim Schleifen zeigt das, wo die Zähne aufliegen."""
+        e = (v.locker.get("mit") if locker else None) or v.mit
+        aus = np.full(len(V), np.nan)
+        if e is None:
+            return aus
+        M, Rb = self.matrix("schiene"), self.basis.Rb
+        P = V @ M[:3, :3].T + M[:3, 3]
+        L = e.lage.matrix(self.k.zentrum)
+        oben = self.schiene_kiefer == "ok"
+        if oben:
+            L = np.linalg.inv(L)
+        B = (P @ L[:3, :3].T + L[:3, 3]) @ Rb.T
+        nz = N @ (Rb @ L[:3, :3] @ M[:3, :3])[2]
+        h, _, _, da = karten["ohne"][1 if oben else 0].abtasten(B[:, 0], B[:, 1])
+        g = B[:, 2] - h if oben else h - B[:, 2]
+        da = da & ((nz < -0.12) if oben else (nz > 0.12)) & (g > -2.0) & (g < 12.0)
+        aus[da] = g[da]
+        return aus
 
     def _kronen(self, k, tief=6.5):
         """Punkte der Zahnkronen (Kaufläche bis ~6,5 mm Richtung Zahnfleisch)."""
@@ -647,21 +754,24 @@ class Fall:
         i = np.nonzero(v)[0][np.argmax(B[v, 2])]
         return P[i]
 
-    def karten(self):
-        """Höhenkarten: Zahnreihen allein und mit Schiene. {'ohne': (OK, UK), 'mit': (OK, UK)}"""
+    def karten(self, form=...):
+        """Höhenkarten: Zahnreihen allein und mit Schiene. {'ohne': (OK, UK), 'mit': (OK, UK)}
+
+        form: Netz der Schiene (Dateikoordinaten); ohne Angabe die aktive Version."""
+        form = self.schiene_form() if form is ... else form
         ok, uk = self.zahnflaechen("ok"), self.zahnflaechen("uk")
         Rb = self.basis.Rb
         P = np.vstack([V[::5] for V, _ in ok + uk]) @ Rb.T
         alles = [ok, uk]
-        if self.schiene is not None:
-            s = self.schiene.bewegt(self.matrix("schiene"))
+        if form is not None:
+            s = form.bewegt(self.matrix("schiene"))
             sf = [(s.V, s.F)]
             P = np.vstack([P, s.V[::5] @ Rb.T])
         # Kartenbereich auf die Zahnbögen begrenzen (Modellsockel sind oft viel größer)
         Z = np.vstack([V for t in self.anat.gruppe("zahn_ok", "zahn_uk") for V in [t.V]]) @ Rb.T
         gr = (np.maximum(P[:, :2].min(0), Z[:, :2].min(0) - 12), np.minimum(P[:, :2].max(0), Z[:, :2].max(0) + 12))
         kart = {"ohne": (Hoehenkarte.aus_flaechen(ok, Rb, False, gr), Hoehenkarte.aus_flaechen(uk, Rb, True, gr))}
-        if self.schiene is not None:
+        if form is not None:
             o, u = kart["ohne"]
             if self.schiene_kiefer == "ok":
                 kart["mit"] = (Hoehenkarte.aus_flaechen(alles[0] + sf, Rb, False, gr), u)
@@ -758,6 +868,8 @@ class Fall:
         d = Rb @ (b.anwenden(k.inzisal, k.zentrum) - a.anwenden(k.inzisal, k.zentrum))
         v.schneide = d
         v.hebung_front = float(-d[2])
+        if len(v.mit.kontaktkraft):
+            v.rechts = self.kontaktbereich(v.mit)[0]
         mol = []
         Z = {t.name: t for t in self.anat.gruppe("zahn_uk")}
         for z in ("z46", "z36"):

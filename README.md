@@ -1,9 +1,9 @@
-# Kiefer-Studio-MK1 · v1.2.1
+# Kiefer-Studio-MK1 · v1.3.0
 
 Lokales Windows-Programm (eine einzelne exe, keine Web-App), das 3D-Scans von Ober- und Unterkiefer
 automatisch in einen menschlichen Schädel setzt, eine Knirschschiene einfügt und sichtbar macht, wie
-sich dadurch Unterkiefer, Kiefergelenke und Kaumuskeln verändern. Alles läuft offline, es werden keine
-Daten übertragen.
+sich dadurch Unterkiefer, Kiefergelenke und Kaumuskeln verändern. Die Schiene lässt sich virtuell abschleifen, in
+mehreren Versionen ausprobieren und wieder als STL speichern. Alles läuft offline, es werden keine Daten übertragen.
 
 ![Übersicht](docs/uebersicht.png)
 
@@ -14,6 +14,14 @@ Daten übertragen.
 | Ohne / mit Schiene nebeneinander | Veränderung der Muskelkraft |
 |---|---|
 | ![Vergleich](docs/vergleich.png) | ![Muskeln](docs/muskeln.png) |
+
+**Schiene schleifen:** Versionen anlegen, mit dem Original überlagern, Abtrag in Millimetern messen
+
+![Schiene schleifen](docs/schleifen.png)
+
+**Versionen im Schädel ausprobieren:** geschliffene Stellen sind bernsteinfarben, rechts steht der Vergleich
+
+![Versionen](docs/versionen.png)
 
 **Ansicht „Überlastung“:** Welche Gelenke und Muskeln tragen beim lockeren Zubeißen zu viel?
 
@@ -51,6 +59,39 @@ vergleichen. Passt er nicht:
 1. **Nächster Bissvorschlag** (Karte „Platzierung“) zeigt die nächstbeste Verzahnung.
 2. Oder unter **Von Hand nachstellen** den Unterkiefer grob richtig hinschieben und **Biss einrasten** drücken.
 3. Wurden die Modelle zusammengesteckt gescannt, die Auswahl auf **Biss: aus den Scan-Dateien** stellen.
+
+### Schiene schleifen
+
+Oben auf **Schiene schleifen** umschalten (oder links auf „Schleifen …“). Das Original bleibt immer unverändert: Der erste
+Strich darauf legt von selbst „Version 1“ an.
+
+1. **Werkzeug wählen:** *Schleifen* (weicher Rand), *Plan schleifen* (alles über einer Ebene, auf der Kaufläche parallel
+   zur Bissebene), *Glätten*, *Zurückholen* (Richtung Original). Durchmesser und Abtrag je Strich sind einstellbar.
+   *Kontakte kürzen* trägt überall dort ab, wo die Gegenzähne bei lockerem Zubeißen aufliegen – wie nach Kontaktfolie.
+2. **Versionen:** *Neu* geht vom Original aus, *Kopie* von der gewählten Version. Jede lässt sich umbenennen und löschen.
+3. **Probieren:** *Im Schädelmodell probieren* setzt die gewählte Version ein. Unter **Form** links oder in der Tabelle
+   rechts wechselt man danach direkt zwischen Original und Versionen. *Alle Versionen durchrechnen* füllt die Tabelle.
+4. **Unterschied zum Original:** Die Farbe zeigt den Abtrag in mm. *Original mit Schleifplan* zeigt die unveränderte
+   Schiene mit dem, was dort weg muss, *beide überlagert* legt die fehlende Schicht durchscheinend über die Version.
+5. **Messen:** Unter dem Mauszeiger steht immer, wie viel mm dort abzuschleifen sind und wie dick das Material danach ist.
+   Mit *Messen* angeklickte Stellen kommen mit Zahnnummer in die Tabelle, *Größte Stellen* trägt die tiefsten ein. Dazu gibt
+   es einen Querschnitt. Messpunkte gelten für alle Versionen; **Werte speichern** schreibt sie als CSV.
+6. **Als STL speichern:** eine Version oder alle auf einmal, im Koordinatensystem der Originaldatei, in mm.
+
+Schutz: *Mindestdicke* verhindert zu dünne Stellen, *Zahnseite schützen* lässt die Innenseite unverändert.
+
+Versionen werden automatisch auf dem PC aufgehoben (`%APPDATA%\Kiefer-Studio\Kiefer-Studio-MK1\schliffe`) und sind wieder
+da, sobald dieselbe Schienen-Datei geladen wird. Wer alle Versionen einer Schiene löscht, löscht auch diese Datei.
+
+| Maus / Taste im Schleifbereich | Funktion |
+|---|---|
+| Links | Arbeiten mit dem gewählten Werkzeug |
+| Rechts ziehen (oder links neben der Schiene) | Drehen |
+| Mittlere Taste oder Umschalt + ziehen | Verschieben |
+| Mausrad / Strg + Mausrad | Zoomen / Werkzeuggröße |
+| Strg + Z / Strg + Y | Rückgängig / Wiederholen |
+
+> Zum Ausprobieren gedacht. Vor dem Schleifen an der echten Schiene bitte mit der Zahnarztpraxis sprechen.
 
 ### Überlastung beim lockeren Zubeißen
 
@@ -105,6 +146,9 @@ eine langsamere Software-Darstellung an (`Kiefer-Studio-MK1.exe --software`).
 - **Zahnfleisch:** Mit Scan zeigt das Bild nur das gescannte Zahnfleisch. Vom Scanrand aus wird es bis über den Knochen
   weitergeführt, und der Modellknochen weicht dahinter zurück. Das betrifft nur das Bild, nicht die Rechnung.
 - **Schiene:** Ihre Innenseite wird auf die Zahnkronen gelegt. Der verbleibende Spalt wird angezeigt.
+- **Schleifen:** Die Schiene wird auf Kanten bis 0,5 mm unterteilt, die Form bleibt dabei gleich. Der Abtrag ist der kürzeste
+  Abstand vom Original zur geschliffenen Fläche, die Materialdicke der kürzeste Weg zur Gegenseite. An schrägen Stellen
+  ergeben Abtrag und Restdicke deshalb zusammen nicht genau die ursprüngliche Dicke.
 - **Biss:** Der Unterkiefer ist ein starrer Körper mit sechs Freiheitsgraden. Gesucht wird die Lage, in der
   Muskelkräfte, Zahnkontakte und Kiefergelenke im Gleichgewicht sind – einmal ohne und einmal mit Schiene.
 - **Kiefergelenk:** Federmodell je Seite mit 35° Gelenkbahnneigung.
@@ -124,6 +168,9 @@ eine langsamere Software-Darstellung an (`Kiefer-Studio-MK1.exe --software`).
 - „Überlastet“ heißt hier: mehr als im gleichmäßigen Vergleichsbiss des Modells. Ob ein Muskel oder Gelenk wirklich
   Beschwerden macht, lässt sich daraus nicht ableiten.
 - Der eigene Schädel, die Lage der Gelenke und die Muskelgröße sind nicht bekannt.
+- Ob eine Version der Schiene besser ist, folgt aus den Werten nicht. Muskel- und Gelenkwerte reagieren schon auf ein bis zwei
+  Zehntelmillimeter an einem Kontaktpunkt – so genau sind Scan und Biss selten.
+- Zahnnummern an Messpunkten gehören zum nächsten Zahn des Modells. Bei fehlenden oder verschobenen Zähnen können sie abweichen.
 
 ### Quellen
 

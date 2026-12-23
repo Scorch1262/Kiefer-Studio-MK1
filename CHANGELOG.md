@@ -1,5 +1,16 @@
 # Änderungen
 
+## 1.3.0
+- Neuer Bereich „Schiene schleifen“: Schiene virtuell abschleifen, plan schleifen, glätten und Material zurückholen, mit
+  Mindestdicke, Schutz der Zahnseite und Rückgängig
+- Beliebig viele Versionen; das Original bleibt unverändert. Versionen lassen sich nacheinander im Schädelmodell probieren
+  und in einer Tabelle vergleichen (Bisshebung, Muskelkraft, Gelenkdruck, Verteilung rechts/links)
+- Unterschied zum Original farbig in mm: auf der Version, als Schleifplan auf dem Original oder beide überlagert
+- Messen: Abtrag und Materialdicke unter dem Mauszeiger, Messpunkte mit Zahnnummer, größte Stellen, Querschnitt
+- Export einzelner oder aller Versionen als STL; Schleifwerte in der CSV-Datei
+- Farbansichten für Materialdicke und Zahnkontakte, „Kontakte kürzen“ nach Art der Kontaktfolie
+- Versionen bleiben auf dem PC gespeichert und erscheinen wieder, wenn dieselbe Schiene geladen wird
+
 ## 1.2.1
 - Anzeigefehler behoben: Um gescannte Kiefer lagen zerrissene Zahnfleisch-Fetzen des Modellschädels, zum Teil frei
   schwebend. Mit Scan wird jetzt nur noch das gescannte Zahnfleisch gezeigt

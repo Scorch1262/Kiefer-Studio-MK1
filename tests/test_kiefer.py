@@ -9,7 +9,7 @@ import numpy as np
 
 WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, WURZEL)
-from kieferstudio import bogen, netz, platzierung as pl            # noqa: E402
+from kieferstudio import bogen, netz, platzierung as pl, schleifen  # noqa: E402
 from kieferstudio.anatomie import Anatomie                          # noqa: E402
 from kieferstudio.fall import Fall                                   # noqa: E402
 from kieferstudio.mechanik import Lage, drehmatrix, drehvektor       # noqa: E402
@@ -212,6 +212,178 @@ class FallTest(unittest.TestCase):
         f.fein["ok"][:] = [0, 2.0, 0, 0, 0, 0]
         b = f.schiene.bewegt(f.matrix("schiene")).V.mean(0)
         self.assertAlmostEqual(np.linalg.norm(b - a), 2.0, places=2)
+
+
+class SchleifTest(unittest.TestCase):
+    """Schiene virtuell abschleifen."""
+
+    @classmethod
+    def setUpClass(cls):
+        f = Fall(Anatomie.laden())
+        f.setze_scan("ok", lade("Beispiel_Oberkiefer"))
+        f.setze_scan("uk", lade("Beispiel_Unterkiefer"))
+        f.scans_platzieren()
+        f.setze_schiene(lade("Beispiel_Knirschschiene_Oberkiefer"), "ok")
+        f.schiene_platzieren()
+        cls.f = f
+        cls.S = f.schliff_vorbereiten()
+
+    def setUp(self):
+        S, k = self.S, self.S.k
+        S.versionen.clear()
+        S.messpunkte.clear()
+        S.neu()
+        self.E, self.N = k.V.astype(float), k.N.astype(float)
+        # Stelle auf der Kaufläche über einem Backenzahn
+        A = self.f.schienenrahmen()
+        B = k.V @ A.T
+        flach = np.nonzero(~k.innen & (k.N @ A[2] > 0.95))[0]
+        self.i = flach[np.argmin(np.abs(B[flach, 1] - B[:, 1].min() - 12) + 0.2 * np.abs(B[flach, 0] - B[:, 0].max() + 5))]
+        self.A = A
+
+    def strich(self, werkzeug, weg=((0, 0),), radius=2.5, tiefe=0.4, dicke=0.5, schutz=True):
+        S, k = self.S, self.S.k
+        S.beginne(werkzeug, radius, tiefe, dicke, schutz, self.A[2] if werkzeug == "plan" else None)
+        for x, y in weg:
+            j = k.baum.query(k.V[self.i] + self.A[0] * x + self.A[1] * y)[1]
+            i = S.bewege(self.E[j], self.N[j], self.E, self.N)
+            if len(i):
+                k.normalen_an(self.E, self.N, i)
+        return S.beende()
+
+    def test_verfeinern_ohne_luecken(self):
+        n, k = self.f.schiene, self.S.k
+        self.assertLessEqual(np.linalg.norm(k.V[k.F] - np.roll(k.V[k.F], 1, axis=1), axis=2).max(), schleifen.KANTE + 1e-3)
+        self.assertEqual(len(bogen.randkanten(k.F, k.n)), len(bogen.randkanten(n.F, len(n.V))))
+
+        def volumen(V, F):
+            return np.einsum("ij,ij->i", V[F[:, 0]].astype(float), np.cross(V[F[:, 1]], V[F[:, 2]])).sum() / 6
+        self.assertAlmostEqual(volumen(k.V, k.F), volumen(n.V, n.F), delta=0.5)
+
+    def test_abtrag_wie_eingestellt(self):
+        """Ein Strich trägt höchstens den eingestellten Wert ab, auch wenn er dieselbe Stelle mehrmals trifft."""
+        weg = [(0, y) for y in np.linspace(0, 5, 12)]
+        self.strich("schleifen", weg + weg[::-1])
+        v = self.S.aktiv
+        self.assertAlmostEqual(float(v.abtrag[self.i]), 0.4, delta=0.01)
+        self.assertLess(v.abtrag.max(), 0.41)
+        self.strich("schleifen", weg)
+        self.assertAlmostEqual(float(v.abtrag[self.i]), 0.8, delta=0.03)
+
+    def test_messen_stimmt(self):
+        """Gemessener Abtrag = kürzester Abstand der Originalpunkte zur neuen Fläche (unabhängig abgetastet)."""
+        self.strich("schleifen", [(0, y) for y in np.linspace(0, 6, 12)], tiefe=0.7)
+        self.strich("plan", [(-2, y) for y in np.linspace(0, 6, 12)], radius=3)
+        S, k = self.S, self.S.k
+        i = np.nonzero(S.aktiv.abtrag > 0.02)[0][::3]
+        nah = (np.abs(self.E - k.V[self.i]) < 16).all(1)
+        P, _ = netz.flaechenpunkte(self.E, k.F[nah[k.F].any(1)], 0.05)
+        d = schleifen.cKDTree(P).query(k.V[i])[0]
+        self.assertLess(np.abs(d - S.aktiv.abtrag[i]).max(), 0.05)
+        self.assertLess(np.quantile(np.abs(d - S.aktiv.abtrag[i]), 0.95), 0.01)
+
+    def test_plan_ist_eben(self):
+        self.strich("plan", [(0, y) for y in np.linspace(0, 6, 16)], radius=3, tiefe=0.5, dicke=0.0)
+        k, v = self.S.k, self.S.aktiv
+        x = self.E - k.V[self.i]
+        m = (np.abs(x @ self.A[0]) < 1.5) & (x @ self.A[1] > 0) & (x @ self.A[1] < 6) & ~k.innen & (np.abs(x @ self.A[2]) < 2)
+        self.assertGreater(m.sum(), 50)
+        self.assertLess(np.ptp(self.E[m] @ self.A[2]), 0.02)
+        self.assertGreater(v.abtrag.max(), 0.45)
+
+    def test_mindestdicke_und_zahnseite(self):
+        S, k = self.S, self.S.k
+        for _ in range(8):
+            self.strich("schleifen", tiefe=1.0, radius=4, dicke=0.8)
+        m = S.aktiv.abtrag > 0.05
+        vorher = k.dicke[m]
+        self.assertGreater(S.restdicke()[m][vorher > 0.85].min(), 0.75)
+        self.assertEqual(S.aktiv.abtrag[k.innen].max(), 0)
+        self.assertGreater(S.aktiv.abtrag.max(), 1.0)
+
+    def test_nie_ueber_das_original(self):
+        """Glätten und Zurückholen tragen nichts auf, was vorher nicht da war."""
+        k, v = self.S.k, self.S.aktiv
+        weg = [(0, y) for y in np.linspace(0, 6, 10)]
+        self.strich("schleifen", weg, tiefe=0.8)
+        for _ in range(3):
+            self.strich("glaetten", weg, radius=4)
+        self.assertLess((v.d * k.N).sum(1).max(), 1e-4)
+        self.strich("zurueck", weg, radius=6, tiefe=1.0)
+        self.assertLess(v.abtrag[self.i], 1e-6)
+
+    def test_rueckgaengig(self):
+        S, v = self.S, self.S.aktiv
+        self.strich("schleifen")
+        a = v.d.copy()
+        self.strich("plan", [(1, 1)])
+        b, m = v.d.copy(), v.abtrag.copy()
+        S.rueckgaengig()
+        np.testing.assert_array_equal(v.d, a)
+        S.rueckgaengig()
+        self.assertEqual(float(np.abs(v.d).max()), 0)
+        self.assertEqual(len(S.rueckgaengig()), 0)
+        S.rueckgaengig(True)
+        S.rueckgaengig(True)
+        np.testing.assert_array_equal(v.d, b)
+        np.testing.assert_array_equal(v.abtrag, m)
+        S.zuruecksetzen()
+        self.assertEqual(float(v.abtrag.max()), 0)
+        S.rueckgaengig()
+        np.testing.assert_array_equal(v.d, b)
+
+    def test_versionen_unabhaengig(self):
+        S = self.S
+        eins = S.aktiv
+        self.strich("schleifen")
+        zwei = S.neu(eins)
+        self.assertEqual((eins.name, zwei.name), ("Version 1", "Version 2"))
+        S.zuruecksetzen()
+        self.assertEqual(float(zwei.abtrag.max()), 0)
+        self.assertGreater(float(eins.abtrag.max()), 0.3)
+        self.assertEqual(float(S.original.abtrag.max()), 0)
+        self.assertEqual(S.eindeutig("version 1", zwei), "version 1 (2)")
+        self.assertEqual(S.eindeutig(' Links/hinten: "neu" '), "Linkshinten neu")
+        S.loesche(zwei)
+        self.assertIs(S.aktiv, eins)
+
+    def test_wirkung_und_dateien(self):
+        """Eine geschliffene Version verändert Biss und Kontakte; Export und Sicherung geben sie genau wieder."""
+        f, S, k = self.f, self.S, self.S.k
+        S.aktiv = None
+        kart = f.karten()
+        v = f.simulieren(karten=kart, mit_knirschen=False)
+        a = f.gegenabstand(k.V, k.N, v, kart)
+        self.assertLess(np.nanmin(a), 0.03)
+        S.aktiv = S.versionen[0]
+        self.assertGreater(len(S.flaeche_abtragen(np.nan_to_num(a, nan=9) < 0.5, 0.3, 0.5)), 20)
+        w = f.simulieren(mit_knirschen=False)
+        self.assertLess(w.hebung_front, v.hebung_front - 0.1)
+        S.messpunkte.append(self.i)
+        with tempfile.TemporaryDirectory() as o:
+            n = f.schiene_form()
+            netz.schreibe_stl(os.path.join(o, "v.stl"), n.V, n.F)
+            m, einheit = netz.lade_stl(os.path.join(o, "v.stl"))
+            self.assertEqual((len(m.F), einheit), (len(k.F), "mm"))
+            np.testing.assert_allclose(m.V.min(0), f.schiene.V.min(0), atol=0.4)
+            S.sichern(os.path.join(o, "x", "v.npz"))
+            T = schleifen.Schliff(k)
+            self.assertEqual(T.laden(os.path.join(o, "x", "v.npz")), 1)
+            np.testing.assert_array_equal(T.versionen[0].d, S.aktiv.d)
+            self.assertEqual((T.messpunkte, T.aktiv), ([self.i], None))
+            with open(os.path.join(o, "kaputt.npz"), "wb") as g:
+                g.write(b"PK nichts")
+            self.assertEqual(T.laden(os.path.join(o, "kaputt.npz")), 0)
+            self.assertEqual(len(T.versionen), 1)
+
+    def test_ortsangabe(self):
+        self.assertRegex(self.f.ort_name(self.S.k.V[self.i], self.S.k.N[self.i]), r"^Zahn 1[67] · Kaufläche$")
+
+    def test_querschnitt(self):
+        k = self.S.k
+        s = schleifen.querschnitt(k.V.astype(float), k.F, k.V[self.i].astype(float), self.f.bogenrichtung(k.V[self.i]))
+        self.assertGreater(len(s), 50)
+        self.assertLess(np.abs((s.reshape(-1, 3) - k.V[self.i]) @ self.f.bogenrichtung(k.V[self.i])).max(), 1e-3)
 
 
 class GipsTest(unittest.TestCase):

@@ -6,11 +6,11 @@ import sys
 import traceback
 
 import numpy as np
-from PySide6.QtCore import QElapsedTimer, QProcess, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QProcess, QSettings, QSize, QStandardPaths, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar,
-                               QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import APP_NAME, __version__
 from . import thema as T
@@ -23,6 +23,8 @@ from .fall import NAME, Fall, Meldung, PlatzierungsFehler
 from .mechanik import Lage
 from .netz import NetzFehler, lade_stl
 from .platzierung import art_aus_name
+from .schleifen import SPUR, Schliff
+from .werkbank import Werkbank, wirkungstabelle
 
 HINWEIS = ("Mechanisches Rechenmodell zur Veranschaulichung – kein Medizinprodukt, ersetzt keine zahnärztliche "
            "Untersuchung. Schädel, Gelenke und Muskeln sind ein Durchschnittsmodell, nur die Scans sind individuell.")
@@ -128,19 +130,36 @@ def scan_objekte(fall, neu=True):
         aus.append(Objekt("scan_" + k, "zaehne", "fest" if k == "ok" else "uk", m.V,
                           m.F, m.N, ao, p=p, farbe=(0.93, 0.90, 0.84),
                           farbe2=ZAHNFLEISCH, glanz=0.32, kontakt=1 if k == "ok" else 2))
-    n = fall.schiene
-    if n is not None:
-        m = n.bewegt(fall.matrix("schiene"))
-        if merk.get("schiene", (None,))[0] is not n:
-            merk["schiene"] = (n, hohlschattierung(m.V, m.F, m.N) * 0.4 + 0.6)
-        aus.append(Objekt("schiene", "schiene", "schiene", m.V, m.F, m.N, merk["schiene"][1],
-                          farbe=(0.36, 0.80, 0.92), glanz=0.75,
-                          kontakt=1 if fall.schiene_kiefer == "ok" else 2, innen=0.8))
+    if fall.schiene is not None:
+        aus.append(schienen_objekt(fall, fall.schiene_form(), fall.version))
     return aus
+
+
+def schienen_objekt(fall, n, version):
+    """Die Schiene in der Form n; abgeschliffene Stellen sind bernsteinfarben."""
+    merk = fall.__dict__.setdefault("_anzeige", {})
+    m = n.bewegt(fall.matrix("schiene"))
+    if merk.get("schiene", (None,))[0] is not n:
+        x = np.zeros(len(n.V)) if version is None else np.clip((version.abtrag - SPUR) / 0.04, 0, 1)
+        merk["schiene"] = (n, hohlschattierung(m.V, m.F, m.N) * 0.4 + 0.6, np.stack([1 - x, x, 0 * x], 1))
+    _, ao, p = merk["schiene"]
+    return Objekt("schiene", "schiene", "schiene", m.V, m.F, m.N, ao, p=p, farbe=(0.36, 0.80, 0.92),
+                  farbe2=(1.0, 0.66, 0.26), glanz=0.75, kontakt=1 if fall.schiene_kiefer == "ok" else 2, innen=0.8)
+
+
+def wirkung(v, k):
+    """Kennwerte einer Simulation für den Vergleich der Versionen."""
+    schl = k.schliesser
+    a, b = v.ohne.muskelkraft[schl].sum(), v.mit.muskelkraft[schl].sum()
+    c, d = sum(v.ohne.gelenkdruck), sum(v.mit.gelenkdruck)
+    return dict(vorn=v.hebung_front, muskel=(b / a - 1) * 100, gelenk=(d / c - 1) * 100, rechts=v.rechts)
 
 
 # --------------------------------------------------------------------------- Fenster
 class Hauptfenster(QMainWindow):
+    _form_gezeigt = _form_karten = None                  # Form der Schiene im 3D-Modell / in den Höhenkarten
+    _sperren = False
+
     def __init__(self, mit_3d=True):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} · v{__version__}")
@@ -159,6 +178,9 @@ class Hauptfenster(QMainWindow):
         self._uhr = QElapsedTimer()
         self._uhr.start()
         self._bild_nr = 0
+        self._schliff_fuer = None                        # Schiene, die zuletzt zum Schleifen vorbereitet wurde
+        o = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+        self.schliff_ordner = os.path.join(o, "schliffe") if o else None       # None: Versionen nicht aufheben
         self._bauen(mit_3d)
         self.takt = QTimer(self)
         self.takt.setInterval(25)
@@ -171,6 +193,10 @@ class Hauptfenster(QMainWindow):
         self.fein_verz.setSingleShot(True)
         self.fein_verz.setInterval(350)
         self.fein_verz.timeout.connect(lambda: self._simulieren(True))
+        self.schliff_verz = QTimer(self)
+        self.schliff_verz.setSingleShot(True)
+        self.schliff_verz.setInterval(700)
+        self.schliff_verz.timeout.connect(self._nach_strich)
         self._kacheln()
         self._schalter()
         g = QSettings().value("fenster/geometrie")
@@ -199,13 +225,28 @@ class Hauptfenster(QMainWindow):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
         v.addWidget(self._kopf())
-        mitte = QHBoxLayout()
+        self.seiten = QStackedWidget()
+        v.addWidget(self.seiten, 1)
+        seite = QWidget()
+        self.seiten.addWidget(seite)
+        mitte = QHBoxLayout(seite)
         mitte.setContentsMargins(10, 10, 10, 10)
         mitte.setSpacing(10)
-        v.addLayout(mitte, 1)
         mitte.addWidget(self._links())
         mitte.addLayout(self._zentrum(mit_3d), 1)
         mitte.addWidget(self._rechts())
+        self.werk = w = Werkbank(self)
+        self.seiten.addWidget(w)
+        w.form_neu.connect(self._form_neu)
+        w.version_neu.connect(self._version_neu)
+        w.liste_neu.connect(self._liste_neu)
+        w.probieren.connect(self._probieren)
+        w.rechne_alle.connect(self._alle_versionen)
+        w.melde.connect(lambda t, f: self._melde(t, f or None))
+        w.ansicht.dateien.connect(self._dateien_abgelegt)
+        w.ansicht.fehler.connect(self._grafik_fehler, Qt.QueuedConnection)
+        if not mit_3d:
+            w.ansicht.hide()
         v.addWidget(self._fuss())
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._abspielen)
         QShortcut(QKeySequence(Qt.Key_M), self, activated=self._muskeln_umschalten)
@@ -223,10 +264,21 @@ class Hauptfenster(QMainWindow):
         b.setObjectName("version")
         h.addWidget(b, 0, Qt.AlignBottom)
         h.addSpacing(14)
-        c = QLabel("SCANS · KNIRSCHSCHIENE · MUSKELN · KIEFERGELENK")
-        c.setObjectName("kicker")
-        c.setMinimumWidth(10)
-        h.addWidget(c)
+        self.bereich = QButtonGroup(self)
+        self.bereich.setExclusive(True)
+        self.bereich_knopf = []
+        for i, (n, tipp) in enumerate((("Simulation", "Scans, Schiene, Biss, Muskeln und Gelenke im Schädelmodell"),
+                                       ("Schiene schleifen", "Schiene virtuell abschleifen, Versionen vergleichen, messen "
+                                                             "und als STL speichern"))):
+            b = QPushButton(n)
+            b.setObjectName("bereich")
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setToolTip(tipp)
+            self.bereich.addButton(b, i)
+            self.bereich_knopf.append(b)
+            h.addWidget(b)
+        self.bereich.idClicked.connect(self.zeige_bereich)
         h.addStretch(1)
         self.b_bild = QPushButton("Bild speichern")
         self.b_bild.setToolTip("Aktuelle 3D-Ansicht als PNG speichern (Strg+S)")
@@ -332,6 +384,25 @@ class Hauptfenster(QMainWindow):
             self.sitz.addButton(b)
             h.addWidget(b)
         self.sitz.buttonClicked.connect(self._sitz_gewechselt)
+        k.inhalt.addLayout(h)
+        h = QHBoxLayout()
+        h.setSpacing(6)
+        l = QLabel("Form")
+        l.setObjectName("gedaempft")
+        h.addWidget(l)
+        self.c_version = QComboBox()
+        self.c_version.setAccessibleName("Version der Schiene")
+        self.c_version.setToolTip("Welche Form der Schiene im Schädelmodell sitzt: das Original oder eine geschliffene Version")
+        self.c_version.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.c_version.setMinimumContentsLength(9)
+        self.c_version.addItem("Original")
+        self.c_version.currentIndexChanged.connect(self._version_gewaehlt)
+        h.addWidget(self.c_version, 1)
+        self.b_schleifen = QPushButton("Schleifen …")
+        self.b_schleifen.setObjectName("mini")
+        self.b_schleifen.setToolTip("Zum Bereich „Schiene schleifen“")
+        self.b_schleifen.clicked.connect(lambda: self.zeige_bereich(1))
+        h.addWidget(self.b_schleifen)
         k.inhalt.addLayout(h)
         h = QHBoxLayout()
         h.setSpacing(6)
@@ -583,6 +654,18 @@ class Hauptfenster(QMainWindow):
         self.l_text.setObjectName("gedaempft")
         k.inhalt.addWidget(self.l_text)
         erg = k
+        # ---- Versionen der Schiene (erst sichtbar, wenn es welche gibt)
+        k = Karte("Versionen der Schiene im Vergleich")
+        self.t_version = wirkungstabelle()
+        self.t_version.setAccessibleName("Vergleich der Versionen")
+        self.t_version.cellClicked.connect(lambda z, _s: self.c_version.setCurrentIndex(z))
+        k.inhalt.addWidget(self.t_version)
+        self.b_alle = QPushButton("Alle Versionen durchrechnen")
+        self.b_alle.setObjectName("mini")
+        self.b_alle.clicked.connect(self._alle_versionen)
+        k.inhalt.addWidget(self.b_alle)
+        k.setVisible(False)
+        self.karte_version = k
         # ---- Lockeres Zubeißen (nur in der Ansicht „Überlastung“)
         k = Karte("Überlastung bei lockerem Zubeißen")
         self.l_last = QLabel("")
@@ -652,7 +735,7 @@ class Hauptfenster(QMainWindow):
         for w in (self.h_kontakt, self.h_boden, self.h_werte, self.h_geist, self.h_sockel):
             k.inhalt.addWidget(w)
         self.karten_biss = [erg, mus, gel, kon]
-        return self._spalte(330, [self.karten_last, erg, mus, gel, kon, k])
+        return self._spalte(330, [self.karten_last, erg, self.karte_version, mus, gel, kon, k])
 
     # ------------------------------------------------------------------ Dateien
     def _ordner(self):
@@ -699,7 +782,8 @@ class Hauptfenster(QMainWindow):
         if self._beschaeftigt:
             return
         o = os.path.join(datenordner(), "beispiele")
-        self.fall.schiene, self.fall.guete["schiene"] = None, None
+        self._schliff_sichern()
+        self.fall.setze_schiene(None)
         self.lade({"ok": os.path.join(o, "Beispiel_Gips_Oberkiefer.stl"),
                    "uk": os.path.join(o, "Beispiel_Gips_Unterkiefer.stl")}, merken=False)
 
@@ -719,6 +803,7 @@ class Hauptfenster(QMainWindow):
             elif a == "schiene" and any(x in n for x in ("unter", "lower", "mandib")):
                 self._sitz_setzen("uk")
         kiefer = self._sitz()
+        self._schliff_sichern()
 
         def arbeit(melden):
             netze = {}
@@ -730,7 +815,7 @@ class Hauptfenster(QMainWindow):
                     raise NetzFehler(f"{os.path.basename(p)} konnte nicht gelesen werden ({e.strerror}).") from e
                 except NetzFehler as e:
                     raise NetzFehler(f"{os.path.basename(p)}: {e}") from e
-            alt = dict(fall.scan), fall.schiene, fall.schiene_kiefer
+            alt = dict(fall.scan), fall.schiene, fall.schiene_kiefer, fall.schliff
             try:
                 hin = []
                 for s, (n, einheit) in netze.items():
@@ -744,7 +829,7 @@ class Hauptfenster(QMainWindow):
                 fall.schiene_kiefer = kiefer
                 return self._alles(melden, fall, bool({"ok", "uk"} & set(netze)), True, hin)
             except PlatzierungsFehler:
-                fall.scan, fall.schiene, fall.schiene_kiefer = alt
+                fall.scan, fall.schiene, fall.schiene_kiefer, fall.schliff = alt
                 fall._punkte.clear()
                 fall.scans_platzieren()
                 raise
@@ -768,8 +853,8 @@ class Hauptfenster(QMainWindow):
             return
         fall = self.fall
         if slot == "schiene":
-            fall.schiene = None
-            fall.guete["schiene"] = None
+            self._schliff_sichern()
+            fall.setze_schiene(None)
             fall.meldungen = [m for m in fall.meldungen if not m.text.startswith("Schiene")]
         else:
             fall.setze_scan(slot, None)
@@ -847,6 +932,7 @@ class Hauptfenster(QMainWindow):
         s = self.fein_teil.currentData()
         self.fall.fein[s][:] = np.array([f.value() for f in self.fein]) * [1, 1, 1, 1, -1, 1]
         self.ansicht.ersetze({"scan_ok", "scan_uk", "schiene"}, scan_objekte(self.fall, False))
+        self.werk.setze_schliff()
         self.fein_verz.start()
 
     def _fein_null(self):
@@ -869,17 +955,28 @@ class Hauptfenster(QMainWindow):
         if self._beschaeftigt:
             self._wartet = karten_neu or bool(self._wartet)
             return
-        fall, alt = self.fall, None if karten_neu else self.karten
+        fall = self.fall
+        # Während gerechnet wird, darf weiter geschliffen werden – deshalb mit einer Momentaufnahme arbeiten
+        form, version = fall.schiene_form(), fall.version
+        rev = None if version is None else version.rev
+        alt = None if karten_neu or form is not self._form_karten else self.karten
+        zeigen = form is not None and form is not self._form_gezeigt
 
         def arbeit(melden):
             melden(0.1, "Berechne Biss, Gelenke und Muskeln …")
-            k = alt or fall.karten()
-            return dict(karten=k, v=fall.simulieren(karten=k, melden=lambda x: melden(x, ""), **self._sim_werte))
-        self._starte(arbeit, self._uebernehmen)
+            k = alt or fall.karten(form)
+            e = dict(karten=k, v=fall.simulieren(karten=k, melden=lambda x: melden(x, ""), **self._sim_werte),
+                     version=version, rev=rev, form=form)
+            if zeigen:
+                e["schiene"] = schienen_objekt(fall, form, version)
+            return e
+        self._starte(arbeit, self._uebernehmen, False)
 
-    def _starte(self, funktion, danach):
+    def _starte(self, funktion, danach, sperren=True):
+        """Startet eine Berechnung im Hintergrund. sperren: Schleifbereich so lange nicht bedienbar."""
         if self._beschaeftigt:
             return
+        self._sperren = sperren
         self._lies_sim()
         self._beschaeftigt = True
         self._schalter()
@@ -890,7 +987,7 @@ class Hauptfenster(QMainWindow):
         a.fortschritt.connect(self._fortschritt)
 
         def ende(erfolg, wert):
-            self._beschaeftigt = False
+            self._beschaeftigt = self._sperren = False
             self.balken.hide()
             if erfolg:
                 danach(wert)
@@ -903,6 +1000,8 @@ class Hauptfenster(QMainWindow):
             if self._wartet is not None:
                 w, self._wartet = self._wartet, None
                 self._simulieren(w)
+            elif self.seiten.currentIndex() == 1:
+                self._schliff_vorbereiten()
         a.fertig.connect(lambda w: ende(True, w))
         a.fehler.connect(lambda t: ende(False, t))
         a.start()
@@ -913,6 +1012,7 @@ class Hauptfenster(QMainWindow):
             self._melde(text)
 
     def _objekte_setzen(self, objekte):
+        self._form_gezeigt = self.fall.schiene_form()
         self.ansicht.zentrum = self.fall.anat.kondylen.mean(0)
         self.ansicht.schiene_kiefer = self.fall.schiene_kiefer
         self.ansicht.setze_objekte(objekte)
@@ -920,8 +1020,12 @@ class Hauptfenster(QMainWindow):
     def _uebernehmen(self, e):
         hatte = self.v is not None and self.v.mit is not None
         self.v, self.karten = e["v"], e["karten"]
+        self._form_karten = e["form"] if "form" in e else self.fall.schiene_form()
         if "objekte" in e:
             self._objekte_setzen(e["objekte"])
+        elif "schiene" in e:
+            self._form_gezeigt = e["form"]
+            self.ansicht.ersetze({"schiene"}, [e["schiene"]])
         self.ansicht.setze_karten(self.karten)
         self.bew = Bewegung(self.fall.k, self.v)
         self.bew.schiene_oben = self.fall.schiene_kiefer == "ok"
@@ -948,6 +1052,176 @@ class Hauptfenster(QMainWindow):
         self._schalter()
         self._melde("Fertig berechnet")
         self._zeichnen(True)
+        # ---- Schleifbereich und Versionen
+        S = self.fall.schliff
+        if S is not None and self.v.mit is not None:
+            v = e.get("version", self.fall.version)
+            z = v or S.original
+            z.ergebnis = ((e["rev"] if e.get("rev") is not None else z.rev, self.sim_kennung()), wirkung(self.v, self.fall.k))
+        if "objekte" in e:
+            if S is not None and self.fall.schiene is not None:
+                self.fall.zahnseite_merken()
+            self.werk.setze_schliff()
+            self._liste_neu(False)
+        self.werk.setze_simulation(self.v, self.karten, "objekte" in e)
+        self.werk.knoepfe()
+        self._versionen_zeigen()
+        if "objekte" in e and self.fall.schiene is not None and S is None:
+            self._schliff_vorbereiten()
+
+    # ------------------------------------------------------------------ Schleifen
+    def zeige_bereich(self, i):
+        """0 = Simulation, 1 = Schiene schleifen."""
+        self.bereich_knopf[i].setChecked(True)
+        self.seiten.setCurrentIndex(i)
+        self._uhr.restart()
+        if i == 1:
+            self._schliff_fuer = None
+            self._schliff_vorbereiten()
+            self.werk.knoepfe()
+
+    def _schliff_pfad(self):
+        if self.schliff_ordner is None or self.fall.schiene is None:
+            return None
+        return os.path.join(self.schliff_ordner, Schliff.schluessel(self.fall.schiene) + ".npz")
+
+    def _schliff_vorbereiten(self):
+        """Macht die geladene Schiene zum Schleifen bereit – beim Öffnen des Bereichs oder wenn es dazu schon gespeicherte
+        Versionen gibt."""
+        fall = self.fall
+        if fall.schiene is None or fall.schliff is not None or self._beschaeftigt or self._schliff_fuer is fall.schiene:
+            return
+        pfad = self._schliff_pfad()
+        gibt_es = pfad is not None and os.path.exists(pfad)
+        if self.seiten.currentIndex() != 1 and not gibt_es:
+            return
+        self._schliff_fuer = fall.schiene                                # nach einem Fehler nicht endlos wiederholen
+
+        def arbeit(melden):
+            melden(0.02, "Bereite die Schiene zum Schleifen vor …")
+            S = fall.schliff_vorbereiten(lambda x: melden(x, ""))
+            return S.laden(pfad) if gibt_es else 0
+
+        def fertig(zahl_):
+            v = fall.schliff.original
+            if self.v is not None and self.v.mit is not None:
+                v.ergebnis = ((v.rev, self.sim_kennung()), wirkung(self.v, self.fall.k))
+            self.werk.setze_schliff()
+            self.werk.setze_simulation(self.v, self.karten)
+            self._versionen_zeigen()
+            if zahl_:
+                self._melde(f"{zahl_} gespeicherte Version{'en' if zahl_ > 1 else ''} zu dieser Schiene geladen", T.TEAL)
+            else:
+                self._melde("Bereit zum Schleifen")
+        self._starte(arbeit, fertig)
+
+    def sim_kennung(self):
+        """Alles außer der Form der Schiene, wovon das Rechenergebnis abhängt."""
+        f = self.fall
+        w = self._sim_werte
+        lagen = tuple(np.round(f.matrix(k), 4).tobytes() if (f.schiene if k == "schiene" else f.scan[k]) is not None else b""
+                      for k in ("ok", "uk", "schiene"))
+        return (tuple(sorted(w.items())), lagen, id(f.scan["ok"]), id(f.scan["uk"]), f.schiene_kiefer)
+
+    def _form_neu(self):
+        """Nach jedem Strich: sichern und – falls gewünscht – den Biss neu berechnen."""
+        self.schliff_verz.start()
+
+    def _nach_strich(self):
+        if self.werk.ansicht._strich:
+            self.schliff_verz.start()
+            return
+        self._schliff_sichern()
+        if self.werk.h_auto.isChecked():
+            self._simulieren(True)
+
+    def _version_neu(self, _v):
+        """Andere Version gewählt: im Modell einsetzen und rechnen."""
+        self._versionen_zeigen()
+        self._simulieren(True)
+
+    def _liste_neu(self, sichern=True):
+        self._versionen_zeigen()
+        if sichern:
+            self._schliff_sichern(True)
+
+    def _version_gewaehlt(self, i):
+        S = self.fall.schliff
+        if S is not None and 0 <= i <= len(S.versionen):
+            self.werk.waehle(None if i == 0 else S.versionen[i - 1])
+
+    def _versionen_zeigen(self):
+        S = self.fall.schliff
+        c = self.c_version
+        c.blockSignals(True)
+        c.clear()
+        c.addItems(["Original"] + ([v.name for v in S.versionen] if S else []))
+        if S is not None and S.aktiv is not None:
+            c.setCurrentIndex(S.versionen.index(S.aktiv) + 1)
+        c.blockSignals(False)
+        n = len(S.versionen) if S else 0
+        self.karte_version.setVisible(n > 0)
+        if n:
+            self.werk.fuelle_wirkung(self.t_version)
+            self.t_version.setFixedHeight(min(32 + 23 * (n + 1), 170))
+
+    def _probieren(self):
+        self.zeige_bereich(0)
+        if self.v is None or self.v.mit is None:
+            return
+        if self.prog.checkedButton().property("k") == "einsetzen":       # beginnt sonst mit dem Biss ohne Schiene
+            self.prog_knopf["pressen"].setChecked(True)
+            self.zeit = 0.0
+        if self.var_knopf["ohne"].isChecked():
+            self.var_knopf["mit"].setChecked(True)
+        self._schalter()
+        if self._form_gezeigt is not self.fall.schiene_form():
+            self._simulieren(True)
+        self._zeichnen(True)
+
+    def _alle_versionen(self):
+        """Rechnet alle Versionen, deren Ergebnis fehlt oder veraltet ist, nacheinander durch."""
+        fall, S = self.fall, self.fall.schliff
+        if S is None or self._beschaeftigt:
+            return
+        self._lies_sim()
+        kennung = self.sim_kennung()
+        offen = [(v, v.rev, fall.schiene if v is S.original else fall.schiene_form(v)) for v in [S.original] + S.versionen
+                 if v.ergebnis is None or v.ergebnis[0] != (v.rev, kennung)]
+        if not offen:
+            self._melde("Alle Versionen sind bereits berechnet")
+            return
+        modell, werte = fall.k, self._sim_werte
+
+        def arbeit(melden):
+            aus = []
+            for i, (v, rev, form) in enumerate(offen):
+                melden(i / len(offen), f"Berechne „{v.name}“ …")
+                aus.append((v, rev, fall.simulieren(karten=fall.karten(form), mit_knirschen=False, **werte)))
+            aus = [(v, rev, wirkung(w, fall.k)) for v, rev, w in aus]
+            fall.k = modell                                              # Animation gehört zur aktiven Version
+            return aus
+
+        def fertig(aus):
+            for v, rev, w in aus:
+                v.ergebnis = ((rev, kennung), w)
+            self.werk.wirkung_zeigen()
+            self._versionen_zeigen()
+            self._melde("Alle Versionen berechnet")
+        self._starte(arbeit, fertig, False)
+
+    def _schliff_sichern(self, loeschen=False):
+        """Versionen im Benutzerordner aufheben, damit sie beim nächsten Laden derselben Schiene wieder da sind."""
+        S, p = self.fall.schliff, self._schliff_pfad()
+        if S is None or p is None:
+            return
+        try:
+            if S.versionen:
+                S.sichern(p)
+            elif loeschen and os.path.exists(p):
+                os.remove(p)
+        except OSError as e:
+            self._melde(f"Die Versionen konnten nicht gesichert werden ({e.strerror}).", T.AMBER)
 
     # ------------------------------------------------------------------ Texte
     def _melde(self, text, farbe=None):
@@ -976,6 +1250,11 @@ class Hauptfenster(QMainWindow):
         self.var_knopf["mit"].setEnabled(mit and not ein)
         self.var_knopf["geteilt"].setEnabled(mit and not ein)
         self.b_csv.setEnabled(self.v is not None)
+        da = self.fall.schiene is not None
+        self.c_version.setEnabled(da and self.fall.schliff is not None and not getattr(self, "_sperren", False))
+        self.b_schleifen.setEnabled(da)
+        self.b_alle.setEnabled(frei)
+        self.werk.setEnabled(frei or not self._sperren)
         self.h_sockel.setEnabled(frei and scans)
         self.h_geist.setEnabled(mit)
         self.ansicht.hinweis = "" if scans or self.fall.schiene is not None else \
@@ -1128,7 +1407,7 @@ class Hauptfenster(QMainWindow):
     def _last_ansicht(self):
         """Umschalten auf/von „Überlastung“: eigene Karte rechts und Seitenansicht beider Seiten."""
         an = self.prog.checkedButton().property("k") == "ueberlastung"
-        if an == self.karten_last.isVisibleTo(self):
+        if an != self.karten_last.isHidden():
             return
         self.karten_last.setVisible(an)
         for k in self.karten_biss:
@@ -1226,6 +1505,8 @@ class Hauptfenster(QMainWindow):
         return bilder
 
     def _abspielen(self):
+        if self.seiten.currentIndex() != 0:
+            return
         self.laeuft = not self.laeuft
         self.b_play.setText("Pause" if self.laeuft else "Abspielen")
         self._uhr.restart()
@@ -1241,7 +1522,8 @@ class Hauptfenster(QMainWindow):
     def _takt(self):
         dt = min(self._uhr.restart() / 1000, 0.1)
         # Während gerechnet wird, steht die Animation – sonst bremst das Zeichnen die Berechnung aus
-        if not self.laeuft or self.bew is None or self._beschaeftigt or not self.isVisible():
+        if not self.laeuft or self.bew is None or self._beschaeftigt or not self.isVisible() \
+                or self.seiten.currentIndex() != 0:
             return
         self.zeit += dt * self.r_tempo.value() / 10
         self._zeichnen()
@@ -1357,6 +1639,8 @@ class Hauptfenster(QMainWindow):
 
     def _muskeln_umschalten(self):
         """Taste M: Muskeln aus und wieder ein (mit der letzten Deckkraft)."""
+        if self.seiten.currentIndex() != 0:
+            return
         x = self.r_muskel.value()
         if x > 0:
             self._muskel_vorher = x
@@ -1388,7 +1672,7 @@ class Hauptfenster(QMainWindow):
 
     # ------------------------------------------------------------------ Speichern
     def bild_speichern(self):
-        im = self.ansicht.grabFramebuffer()
+        im = (self.werk.ansicht if self.seiten.currentIndex() == 1 else self.ansicht).grabFramebuffer()
         p, _ = QFileDialog.getSaveFileName(self, "Bild speichern", os.path.join(self._ordner(), "Kiefer-Studio.png"),
                                            "PNG-Bild (*.png)")
         if p:
@@ -1430,6 +1714,10 @@ class Hauptfenster(QMainWindow):
             for i, m in enumerate(k.muskeln[:12]):
                 r(f"Lockeres Zubeißen: Mehrbelastung {m.name} {'rechts' if m.seite == 'R' else 'links'}", "%",
                   a[0][i] * 100, b[0][i] * 100 if b else None)
+        S = self.fall.schliff
+        if S is not None and S.versionen:
+            z[1][3] = f"Mit Schiene ({S.version.name})"
+            z += [[]] + self.werk.werte_tabelle()
         return z
 
     def werte_speichern(self):
@@ -1452,7 +1740,9 @@ class Hauptfenster(QMainWindow):
         m.setTextFormat(Qt.RichText)
         m.setText(f"<b>{APP_NAME}</b> · Version {__version__}<br><br>"
                   "Maus: links drehen · rechts verschieben · Rad zoomen · Doppelklick zurück<br>"
-                  "Leertaste: Animation anhalten/abspielen · M: Muskeln aus/ein · Strg+S: Bild speichern")
+                  "Leertaste: Animation anhalten/abspielen · M: Muskeln aus/ein · Strg+S: Bild speichern<br><br>"
+                  "Schiene schleifen: links arbeiten · rechts drehen · Mitte oder Umschalt verschieben · Strg+Rad: "
+                  "Werkzeuggröße · Strg+Z / Strg+Y: rückgängig / wiederholen")
         m.setInformativeText(
             HINWEIS + "<br><br>Ob mit einer Schiene weniger gepresst wird, hängt von der Person ab und lässt sich nicht "
             "aus der Form berechnen. Dafür gibt es den Regler „Angenommene Entspannung“.<br><br>"
@@ -1465,7 +1755,9 @@ class Hauptfenster(QMainWindow):
         self.takt.stop()
         if self.arbeiter is not None and self.arbeiter.isRunning():
             self.arbeiter.wait(8000)
+        self._schliff_sichern()
         self.ansicht.aufraeumen()
+        self.werk.ansicht.aufraeumen()
         super().closeEvent(e)
 
 

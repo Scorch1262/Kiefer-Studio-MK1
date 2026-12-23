@@ -1,6 +1,7 @@
 """Selbsttest für die fertige exe: rechnet das Beispiel komplett durch und öffnet das Fenster."""
 import os
 import sys
+import tempfile
 import time
 import traceback
 
@@ -11,7 +12,7 @@ def pruefen(schreibe):
     from . import APP_NAME, __version__
     from .anatomie import Anatomie, datenordner
     from .fall import Fall
-    from .netz import lade_stl
+    from .netz import lade_stl, schreibe_stl
 
     fehler = []
 
@@ -55,6 +56,32 @@ def pruefen(schreibe):
          f"rechts {mu[0] * 100:+.0f} %, links {mu[1] * 100:+.0f} %")
     soll("Schiene gleicht den hohen Zahn aus", max(ge2.max(), mu2[:12].max()) < 0.2)
 
+    S = f.schliff_vorbereiten()
+    k, z = S.k, f.schienenrahmen()[2]
+    soll("Schleifen: Zahnseite erkannt", 0.15 < k.innen.mean() < 0.55 and (k.N[k.innen] @ z).mean() < -0.2,
+         f"{k.innen.mean() * 100:.0f} %")
+    S.neu()
+    a = f.gegenabstand(k.V, k.N, v, f.karten())
+    i = int(np.nanargmin(a))
+    V, N = k.V.astype(float), k.N.astype(float)
+    S.beginne("schleifen", 3.0, 0.3, 1.0)
+    S.bewege(k.V[i], k.N[i], V, N)
+    S.beende()
+    w = S.kennzahlen()
+    soll("Schleifen: Abtrag wie eingestellt", abs(w["max"] - 0.3) < 0.01 and w["volumen"] > 1,
+         f"{w['max']:.2f} mm, {w['volumen']:.1f} mm³ an {f.ort_name(k.V[i], k.N[i])}")
+    u = f.simulieren(250.0, mit_knirschen=False)
+    soll("Schleifen: Version verändert den Biss", v.hebung_front - u.hebung_front > 0.005,
+         f"{v.hebung_front:.2f} → {u.hebung_front:.2f} mm")
+    with tempfile.TemporaryDirectory() as ordner:
+        n = f.schiene_form()
+        schreibe_stl(os.path.join(ordner, "v.stl"), n.V, n.F)
+        m, _ = lade_stl(os.path.join(ordner, "v.stl"))
+        S.sichern(os.path.join(ordner, "v.npz"))
+        d = S.aktiv.d.copy()
+        soll("Schleifen: STL-Export und Sichern", len(m.F) == len(n.F) and S.laden(os.path.join(ordner, "v.npz")) == 1
+             and np.array_equal(S.versionen[0].d, d), f"{len(m.F)} Dreiecke")
+
     g = Fall(f.basis)
     for k, n in (("ok", "Beispiel_Gips_Oberkiefer.stl"), ("uk", "Beispiel_Gips_Unterkiefer.stl")):
         g.setze_scan(k, lade_stl(os.path.join(o, n))[0])
@@ -77,6 +104,7 @@ def pruefen(schreibe):
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
     w = Hauptfenster(mit_3d=False)
+    w.schliff_ordner = None
     w.show()
 
     def warten(ms):
@@ -116,6 +144,24 @@ def pruefen(schreibe):
     p = QPointF(140, 100)
     a.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p, p, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
     soll("Drehrichtung der Maus", bild_x() > x0 + 0.02)
+    w.zeige_bereich(1)
+    warten(100)
+    while w._beschaeftigt and time.time() < ende:
+        warten(50)
+    b = w.werk
+    b.neu(False)
+    b._kontakte_kuerzen()
+    b.stellen()
+    warten(900)
+    while w._beschaeftigt and time.time() < ende:
+        warten(50)
+    e = w.fall.schliff.aktiv
+    soll("Schleifbereich", e is not None and 0.05 < e.abtrag.max() < 0.25 and b.t_mess.rowCount() > 0 and e.ergebnis is not None,
+         f"{b.t_mess.rowCount()} Messpunkte, {w.status.text()}")
+    b.rueckgaengig()
+    soll("Schleifbereich: Rückgängig", e.abtrag.max() == 0)
+    b.probieren.emit()
+    soll("Version im Modell", w.seiten.currentIndex() == 0 and w.c_version.currentText() == e.name)
     w.r_muskel.setValue(0)
     soll("Muskeln unsichtbar", a.sicht["muskel"] == 0 and w.r_sicht["muskel"].value() == 0)
     w.close()

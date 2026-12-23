@@ -41,7 +41,7 @@ in vec3 vPos, vNor, vTeil; in float vAo, vW; out vec4 aus;
 uniform vec3 uFarbe0, uFarbe1, uFarbe2, uAuge, uRechts, uOben; uniform float uAlpha, uGlanz, uRand;
 uniform int uMuskel, uKontakt; uniform mat3 uRb; uniform mat4 uMandInv; uniform sampler2D uKarte;
 uniform vec4 uKarteG;                      // x0, y0, Zelle, Schwelle
-uniform vec2 uKarteN; uniform float uInnen, uSchatten;
+uniform vec2 uKarteN; uniform float uInnen, uSchatten, uEigen;
 uniform float uGlut0, uGlut1, uGlut2, uGelenkS, uGelenkR; uniform vec3 uGelenkP, uGelenkF;
 void main(){
   vec3 N=normalize(vNor), V=normalize(uAuge-vPos);
@@ -78,6 +78,7 @@ void main(){
   c=mix(c,uGelenkF,gel*0.85); glut=max(glut,gel);
   vec3 f=c*(licht*mix(1.0,ao,0.55)+umg*ao*1.15)+vec3(1.0,0.97,0.92)*sp*ao+vec3(0.45,0.62,0.68)*fr*uRand*ao;
   f+=c*glut*(0.30+0.55*fr);
+  f=mix(f,c*(0.62+0.38*kopf),uEigen);
   float a=uAlpha; if(uAlpha<0.995) a=max(clamp(uAlpha+fr*0.45,0.0,1.0),gel*0.92);
   aus=vec4(pow(f,vec3(0.92)),a);
 }"""
@@ -110,6 +111,10 @@ class Objekt:
     muskel: tuple = None             # Indizes der (bis zu drei) Muskelanteile
     innen: float = 0.55
     farbe2: tuple = (0.78, 0.46, 0.44)      # Zahnfleischanteil (Spalte 2 von p)
+    farbe3: tuple = None                    # Spalte 3 von p (sonst wie farbe)
+    M: np.ndarray = None                    # eigene Lage (4x4), falls V nicht in Schädelkoordinaten liegt
+    eigen: float = 0.0                      # 0..1: Farbe unabhängig vom Licht zeigen (Messfarben)
+    daten: np.ndarray = None                # Kopie der Puffer-Daten für schnelle Teiländerungen
     vao: object = None
     vbo: object = None
     ebo: object = None
@@ -190,6 +195,8 @@ BLICK_LAST = [0, 16, -8, 470, 80, 2]      # Seitenansicht für „Überlastung�
 class Ansicht3D(QOpenGLWidget):
     dateien = Signal(list)
     fehler = Signal(str)
+    ABSTAND = 60, 1100                        # erlaubter Kameraabstand (mm)
+    DURCHSICHTIG = ("schaedel", "mandibula", "zahnfleisch", "mundboden", "muskel", "schiene", "gegenkiefer", "original")
 
     def __init__(self, eltern=None):
         super().__init__(eltern)
@@ -294,6 +301,7 @@ class Ansicht3D(QOpenGLWidget):
         o.vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
         o.vbo.create()
         o.vbo.bind()
+        o.daten = d if o.farbe3 is not None else None
         b = d.tobytes()
         o.vbo.allocate(b, len(b))
         o.ebo = QOpenGLBuffer(QOpenGLBuffer.IndexBuffer)
@@ -308,6 +316,40 @@ class Ansicht3D(QOpenGLWidget):
         o.vbo.release()
         o.ebo.release()
         o.zahl = o.F.size
+
+    def auffrischen(self, o, i=None, ort=None, normale=None, farbe=None, dreiecke=None):
+        """Ändert Ecken, Normalen oder Farben eines Teils ohne Neuaufbau. i: betroffene Ecken (None = alle)."""
+        i = slice(None) if i is None else i
+        if ort is not None:
+            o.V[i] = ort
+        if normale is not None:
+            o.N[i] = normale
+        if farbe is not None:
+            o.p[i] = farbe
+        if dreiecke is not None:
+            o.F = dreiecke
+        if o.vao is None or o.daten is None or self.g is None:
+            self.update()
+            return                                                       # wird beim nächsten Zeichnen komplett geladen
+        self.makeCurrent()
+        for spalte, x in ((slice(0, 3), ort), (slice(3, 6), normale), (slice(8, 11), farbe)):
+            if x is not None:
+                o.daten[i, spalte] = x
+        if ort is not None or normale is not None or farbe is not None:
+            b = o.daten.tobytes()
+            o.vbo.bind()
+            o.vbo.write(0, b, len(b))
+            o.vbo.release()
+        if dreiecke is not None:
+            b = np.ascontiguousarray(dreiecke, np.uint32).tobytes()
+            o.vao.bind()
+            o.ebo.bind()
+            o.ebo.allocate(b, len(b))
+            o.vao.release()
+            o.ebo.release()
+            o.zahl = dreiecke.size
+        self.doneCurrent()
+        self.update()
 
     def _texturen(self):
         for t in self._tex.values():
@@ -440,18 +482,20 @@ class Ansicht3D(QOpenGLWidget):
 
         def eines(o, a, mat=None, farbe=None, ohne_kontakt=False):
             self._i("uMuskel", 1 if o.art == "muskel" else 0)
-            self._m4("uM", mat if mat is not None else {"fest": np.eye(4), "uk": M, "schiene": S}.get(o.art, np.eye(4)))
+            m = mat if mat is not None else {"fest": np.eye(4), "uk": M, "schiene": S}.get(o.art, np.eye(4))
+            self._m4("uM", m if o.M is None else m @ o.M)
             self._f("uAlpha", a)
             self._f("uGlanz", o.glanz)
             self._f("uRand", 0.55 if o.gruppe == "schiene" else 0.16)
             self._f("uInnen", o.innen)
+            self._f("uEigen", o.eigen)
             gs = 0.0 if bild.gelenk is None or farbe else bild.gelenk[2]
             self._f("uGelenkS", gs)
             if gs > 0:
                 self._v3("uGelenkP", bild.gelenk[0])
                 self._v3("uGelenkF", bild.gelenk[1])
                 self._f("uGelenkR", bild.gelenk[3])
-            f = [farbe or o.farbe, farbe or o.farbe2, farbe or o.farbe]
+            f = [farbe or o.farbe, farbe or o.farbe2, farbe or o.farbe3 or o.farbe]
             self._f("uSchatten", 0.0 if farbe else 1.0)
             if o.muskel is not None and bild.farben is not None:
                 f = [bild.farben[i] if i is not None else o.farbe for i in o.muskel]
@@ -482,7 +526,7 @@ class Ansicht3D(QOpenGLWidget):
         g.glEnable(0x0BE2)
         g.glBlendFuncSeparate(0x0302, 0x0303, 1, 0x0303)
         gruppen = []
-        for name in ("schaedel", "mandibula", "zahnfleisch", "mundboden", "muskel", "schiene"):
+        for name in self.DURCHSICHTIG:
             teil = [(o, alpha(o)) for o in self.objekte if o.gruppe == name and 0.01 < alpha(o) < 0.995]
             if teil:
                 gruppen.append((teil, None, None))
@@ -725,7 +769,7 @@ class Ansicht3D(QOpenGLWidget):
         self.blick("schraeg")
 
     def wheelEvent(self, e):
-        self.kam.abstand = float(np.clip(self.kam.abstand * 0.9988 ** e.angleDelta().y(), 60, 1100))
+        self.kam.abstand = float(np.clip(self.kam.abstand * 0.9988 ** e.angleDelta().y(), *self.ABSTAND))
         self._kamtimer.stop()
         self.update()
 
