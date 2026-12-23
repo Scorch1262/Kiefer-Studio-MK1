@@ -2,7 +2,7 @@
 import os
 import sys
 
-KIT_VERSION = "1.0.2"
+KIT_VERSION = "1.0.3"
 PROGRAMM = "Kiefer-Studio-MK1"
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY_VERSIONEN = ("3.11", "3.12", "3.13")

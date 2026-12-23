@@ -48,6 +48,8 @@ jobs:
           $n = "Kiefer-Studio-MK1-v${{ steps.v.outputs.nr }}-Windows"
           New-Item -ItemType Directory -Force "paket/$n" | Out-Null
           Copy-Item dist/Kiefer-Studio-MK1.exe, README.md, LIZENZEN.md "paket/$n/"
+          Copy-Item LICENSE "paket/$n/LICENSE.txt"
+          Copy-Item lizenzen "paket/$n/lizenzen" -Recurse
           Copy-Item beispiele "paket/$n/beispiele" -Recurse
           Copy-Item docs "paket/$n/docs" -Recurse
           Compress-Archive -Path "paket/$n" -DestinationPath "$n.zip"
@@ -103,7 +105,8 @@ jobs:
           mkdir -p "paket/$n"
           ditto dist/Kiefer-Studio-MK1.app "paket/$n/Kiefer-Studio-MK1.app"
           cp README.md LIZENZEN.md "paket/$n/"
-          cp -R beispiele docs "paket/$n/"
+          cp LICENSE "paket/$n/LICENSE.txt"
+          cp -R beispiele docs lizenzen "paket/$n/"
           ditto -c -k --sequesterRsrc --keepParent "paket/$n" "$n.zip"
 
       - uses: actions/upload-artifact@v4
@@ -140,5 +143,6 @@ jobs:
               fi
             done
           else
-            gh release create "$t" fertig/*.zip --title "Kiefer-Studio-MK1 $t" --target "$GITHUB_SHA" --generate-notes
+            gh release create "$t" fertig/*.zip --title "Kiefer-Studio-MK1 $t" --target "$GITHUB_SHA" --generate-notes \
+              --notes "Freie Software unter der GPL 3, ohne Gewährleistung. Der Quellcode liegt hier als „Source code“ bei, die Lizenzen der Bausteine stehen in LIZENZEN.md."
           fi

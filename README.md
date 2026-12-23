@@ -1,4 +1,4 @@
-# Kiefer-Studio-MK1 · v1.5.0
+# Kiefer-Studio-MK1 · v1.5.1
 
 Lokales Programm für Windows (eine einzelne exe) und Mac mit Apple-Chip, keine Web-App, das 3D-Scans von Ober- und Unterkiefer
 automatisch in einen menschlichen Schädel setzt, eine Knirschschiene einfügt und sichtbar macht, wie
@@ -282,6 +282,17 @@ eine langsamere Software-Darstellung an (`Kiefer-Studio-MK1.exe --software`).
   oberste Kopfgelenke: Goel et al. (1988), J Biomech 21:673–680
 - Volumen der Halsmuskeln: Zheng et al. (2013), J Biomech 46:899–904, [PMC3648672](https://pmc.ncbi.nlm.nih.gov/articles/PMC3648672)
 
+## Lizenz
+
+Copyright © 2026 Scorch1262
+
+Kiefer-Studio-MK1 ist freie Software unter der GNU General Public License, Version 3 (GPL 3). Du darfst das Programm nutzen,
+ändern und weitergeben. Wer es weitergibt, auch in geänderter Form, muss den Quellcode unter derselben Lizenz mit anbieten. Es
+gibt keine Gewährleistung. Der vollständige Text steht in [LICENSE](LICENSE).
+
+Die 3D-Daten (`assets/`, `beispiele/`, Bilder davon in `docs/`) stammen aus BodyParts3D, © The Database Center for Life Science,
+und stehen unter CC BY 4.0. Alle Bausteine mit Lizenz und Quelle: [LIZENZEN.md](LIZENZEN.md).
+
 ## Aufbau
 
 ```
@@ -293,6 +304,7 @@ kieferstudio/             Programmcode
 assets/                   Schädelmodell, Symbol
 beispiele/                Beispiel-Scans und -Schiene (STL)
 docs/                     Bilder für dieses README
+LICENSE, lizenzen/        GPL 3 und die Lizenztexte der mitgelieferten Bausteine
 offline_build_kit/        exe ohne Internet bauen (Mac lädt, Windows 10 baut)
 tests/                    automatische Tests
 tools/                    Hilfsprogramme, mit denen assets/, beispiele/ und docs/ erzeugt wurden

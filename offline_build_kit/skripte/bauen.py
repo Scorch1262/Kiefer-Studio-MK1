@@ -109,7 +109,8 @@ def main():
         z.write(exe, name + "/" + os.path.basename(exe))
         for d in ("README.md", "LIZENZEN.md"):
             z.write(os.path.join(projekt, d), name + "/" + d)
-        for o in ("beispiele", "docs"):
+        z.write(os.path.join(projekt, "LICENSE"), name + "/LICENSE.txt")
+        for o in ("beispiele", "docs", "lizenzen"):
             for d in sorted(os.listdir(os.path.join(projekt, o))):
                 z.write(os.path.join(projekt, o, d), "%s/%s/%s" % (name, o, d))
     ueberschrift("Fertig")

@@ -14,14 +14,15 @@ if sys.platform == "win32":
         ffi=FixedFileInfo(filevers=z, prodvers=z, mask=0x3F, flags=0, OS=0x40004, fileType=1, subtype=0),
         kids=[StringFileInfo([StringTable("040704B0", [
             StringStruct("FileDescription", "Kiefer-Studio-MK1 – Schädel, Schiene, Kaumuskeln"),
-            StringStruct("FileVersion", __version__), StringStruct("ProductName", APP_NAME),
+            StringStruct("FileVersion", __version__), StringStruct("LegalCopyright", "© 2026 Scorch1262 · GPL 3"), StringStruct("ProductName", APP_NAME),
             StringStruct("ProductVersion", __version__), StringStruct("OriginalFilename", APP_NAME + ".exe")])]),
             VarFileInfo([VarStruct("Translation", [0x407, 1200])])])
 
 a = Analysis(
     ["Kiefer-Studio-MK1.py"],
     pathex=[SPECPATH],
-    datas=[("assets", "assets"), ("beispiele", "beispiele"), ("LIZENZEN.md", ".")],
+    datas=[("assets", "assets"), ("beispiele", "beispiele"), ("LIZENZEN.md", "."), ("LICENSE", "."),
+           ("lizenzen", "lizenzen")],
     hiddenimports=["kieferstudio.selbsttest"],
     excludes=["tkinter", "matplotlib", "PIL", "trimesh", "skimage", "pytest", "IPython", "networkx", "sklearn"],
 )
@@ -33,7 +34,7 @@ if sys.platform == "darwin":
                  bundle_identifier="de.kieferstudio.mk1",
                  info_plist={"CFBundleDisplayName": APP_NAME, "CFBundleShortVersionString": __version__,
                              "CFBundleVersion": __version__, "NSHighResolutionCapable": True,
-                             "LSMinimumSystemVersion": "14.0", "LSApplicationCategoryType": "public.app-category.medical"})
+                             "LSMinimumSystemVersion": "14.0", "NSHumanReadableCopyright": "© 2026 Scorch1262 · GPL 3", "LSApplicationCategoryType": "public.app-category.medical"})
 else:
     exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name=APP_NAME, console=False, upx=False,
               icon=os.path.join("assets", "icon.ico") if sys.platform == "win32" else None, version=version)

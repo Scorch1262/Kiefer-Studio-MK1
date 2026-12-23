@@ -387,6 +387,27 @@ class SchleifTest(unittest.TestCase):
         self.assertLess(np.abs((s.reshape(-1, 3) - k.V[self.i]) @ self.f.bogenrichtung(k.V[self.i])).max(), 1e-3)
 
 
+class LizenzTest(unittest.TestCase):
+    def test_lizenzen_liegen_bei(self):
+        """Lizenztext vollständig, jede Bibliothek genannt, Texte in exe, Release und Offline-Kit enthalten."""
+        def lies(*p):
+            with open(os.path.join(WURZEL, *p), encoding="utf-8") as f:
+                return f.read()
+        gpl = lies("LICENSE")
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", gpl[:200])
+        self.assertIn("Version 3, 29 June 2007", gpl[:200])
+        self.assertIn("END OF TERMS AND CONDITIONS", gpl)
+        hinweise = lies("LIZENZEN.md").lower()
+        for z in lies("requirements.txt").splitlines():
+            if z.strip():
+                name, _, nr = z.split(";")[0].strip().partition("==")
+                self.assertIn({"av": "pyav " + nr}.get(name, name).lower(), hinweise)
+        for datei in (("Kiefer-Studio-MK1.spec",), (".github", "workflows", "build-exe.yml"),
+                      ("offline_build_kit", "skripte", "bauen.py")):
+            self.assertIn("LICENSE", lies(*datei), datei)
+            self.assertIn("lizenzen", lies(*datei), datei)
+
+
 class RumpfTest(unittest.TestCase):
     """Erweitertes Modell: Wirbelsäule, Brustkorb, Zungenbein-, Hals- und Nackenmuskeln."""
 

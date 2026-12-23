@@ -1,4 +1,4 @@
-# Offline-Build-Kit 1.0.2 – Kiefer-Studio-MK1
+# Offline-Build-Kit 1.0.3 – Kiefer-Studio-MK1
 
 Baut `Kiefer-Studio-MK1.exe` auf einem Windows-10-PC **ohne Internet**. Der Mac lädt vorher alles Nötige herunter.
 

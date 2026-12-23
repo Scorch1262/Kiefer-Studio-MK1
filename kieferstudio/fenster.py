@@ -2178,7 +2178,10 @@ class Hauptfenster(QMainWindow):
             "Kiefer → Nacken zeigt, wie sich einseitiger Muskelzug bis zu den Halswirbeln fortsetzen könnte. Das Mitspannen "
             "der Halsmuskeln ist gemessen, dauerhaft verschobene Halswirbel durch einen schiefen Biss sind nicht belegt.<br><br>"
             "Schädel und Muskeln: BodyParts3D, © The Database Center for Life Science, CC BY 4.0 (bearbeitet). "
-            "Quellen der Muskelwerte: siehe README.")
+            "Quellen der Muskelwerte: siehe README.<br><br>"
+            "© 2026 Scorch1262. Freie Software: Du darfst das Programm unter den Bedingungen der "
+            "<a href='https://www.gnu.org/licenses/gpl-3.0.html' style='color:%s'>GPL 3</a> nutzen, ändern und weitergeben. Ohne "
+            "Gewährleistung. Der Lizenztext liegt als LICENSE bei, die Bausteine stehen in LIZENZEN.md." % T.TEAL)
         m.exec()
 
     def closeEvent(self, e):

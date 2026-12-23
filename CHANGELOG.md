@@ -1,5 +1,11 @@
 # Änderungen
 
+## 1.5.1
+- Lizenz ergänzt: Der Programmcode steht unter der GPL 3 (`LICENSE`), die 3D-Daten weiter unter CC BY 4.0
+- `LIZENZEN.md` neu gegliedert, mit Versionen und Quellcode-Adressen aller Bausteine; Lizenztexte im Ordner `lizenzen/`
+- Lizenztexte liegen auch in exe, Mac-App und den ZIP-Dateien des Releases; Hinweis im Info-Fenster
+- Am Rechnen und Anzeigen hat sich gegenüber 1.5.0 nichts geändert
+
 ## 1.5.0
 - Neue Animation „Nacken“ (Kiefer → Nacken): zeigt in vier Stufen, wie sich ein einseitiger Biss über Kaumuskeln und
   mitspannende Halsmuskeln bis zu den Halswirbeln fortsetzen kann. Mit Kamerafahrt, Werten ohne/mit Schiene und

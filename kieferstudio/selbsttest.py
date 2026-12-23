@@ -24,6 +24,8 @@ def pruefen(schreibe):
     schreibe(f"{APP_NAME} v{__version__} · Python {sys.version.split()[0]} · {sys.platform}")
     t = time.time()
     f = Fall(Anatomie.laden())
+    texte = [os.path.join(datenordner(), d) for d in ("LICENSE", "LIZENZEN.md", os.path.join("lizenzen", "LGPL-3.0.txt"))]
+    soll("Lizenztexte liegen bei", all(os.path.isfile(p) for p in texte))
     soll("Schädelmodell geladen", len(f.basis.teile) > 60, f"{len(f.basis.teile)} Teile")
     o = os.path.join(datenordner(), "beispiele")
     n = {k: lade_stl(os.path.join(o, d))[0] for k, d in

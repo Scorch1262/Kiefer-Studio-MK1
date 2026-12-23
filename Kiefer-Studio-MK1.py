@@ -1,6 +1,9 @@
 """Startdatei von Kiefer-Studio-MK1.
 
-Aufruf:  Kiefer-Studio-MK1 [Dateien.stl ...] [--software] [--selbsttest [Protokolldatei]]"""
+Aufruf:  Kiefer-Studio-MK1 [Dateien.stl ...] [--software] [--selbsttest [Protokolldatei]]
+
+Copyright (C) 2026 Scorch1262
+Freie Software unter der GNU General Public License, Version 3. Ohne Gewährleistung. Text in LICENSE, Bausteine in LIZENZEN.md."""
 import os
 import sys
 
