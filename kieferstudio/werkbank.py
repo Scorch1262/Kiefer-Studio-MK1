@@ -607,7 +607,7 @@ class Werkbank(QWidget):
         k.inhalt.addLayout(g)
         R = self.fenster._regler
         l, self.r_gross = R("Werkzeug-Durchmesser", 10, 120, 40, lambda x: f"{zahl(x / 10)} mm",
-                            "Auch mit Strg + Mausrad")
+                            f"Auch mit {T.STRG}Mausrad")
         k.inhalt.addLayout(l)
         l, self.r_tief = R("Abtrag je Strich", 1, 20, 4, lambda x: f"{zahl(x * 0.05, 2)} mm",
                            "So viel nimmt ein Strich höchstens weg")
@@ -625,7 +625,7 @@ class Werkbank(QWidget):
         g = QGridLayout()
         g.setSpacing(6)
         for i, (s, n, tipp, f) in enumerate((
-                ("zurueck", "Rückgängig", "Strg+Z", self.rueckgaengig), ("vor", "Wiederholen", "Strg+Y", self.wiederholen),
+                ("zurueck", "Rückgängig", T.STRG + "Z", self.rueckgaengig), ("vor", "Wiederholen", T.STRG + "Y", self.wiederholen),
                 ("null", "Alles zurücksetzen", "Version wieder auf die Form des Originals bringen", self._zuruecksetzen),
                 ("kontakt", "Kontakte kürzen", "Trägt an allen Stellen, an denen die Gegenzähne bei lockerem Zubeißen "
                                                "aufliegen, den eingestellten Abtrag ab", self._kontakte_kuerzen))):
@@ -878,7 +878,7 @@ class Werkbank(QWidget):
         if a.werkzeug in ("glaetten", "zurueck"):
             links = "links " + ("glätten" if a.werkzeug == "glaetten" else "zurückholen")
         self.l_maus.setText(f"Maus: {links} · rechts drehen · Mitte oder Umschalt schieben · Rad zoomen · "
-                            "Strg + Rad Werkzeuggröße")
+                            f"{T.STRG}Rad Werkzeuggröße")
         a.update()
 
     def _anzeige(self, *_):

@@ -1,5 +1,6 @@
 """Farben und Stil – wie die übrigen Dashboards: dunkel, Amber und Teal, HUD-Ecken."""
 import os
+import sys
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -15,6 +16,7 @@ GEDAEMPFT = "#8A93A0"
 TEAL = "#35D0BA"
 AMBER = "#FFB84D"
 ROT = "#FF5C5C"
+STRG = "⌘" if sys.platform == "darwin" else "Strg+"
 MONO = '"Consolas","Menlo","DejaVu Sans Mono",monospace'
 
 def _pfeil():
@@ -46,7 +48,7 @@ QPushButton:disabled {{ color: #545C68; border-color: {LINIE}; background: {KART
 QPushButton#haupt {{ background: {AMBER}; color: #14171C; border: 1px solid {AMBER}; font-weight: 700; }}
 QPushButton#haupt:hover {{ background: #FFC873; }}
 QPushButton#haupt:disabled {{ background: {LINIE}; color: #6A7280; border-color: {LINIE}; }}
-QPushButton#chip {{ padding: 5px 7px; border-radius: 4px; }}
+QPushButton#chip {{ padding: 5px 6px; border-radius: 4px; }}
 QPushButton#bereich {{ padding: 6px 13px; font-weight: 600; }}
 QPushButton#mini {{ padding: 3px 8px; font-size: 8.5pt; }}
 QPushButton#klapp {{ background: transparent; border: none; text-align: left; padding: 2px 0; color: {GEDAEMPFT};

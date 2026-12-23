@@ -1,4 +1,4 @@
-"""Zeichnet das Programmsymbol (assets/icon.png/.ico) und den Auswahlpfeil. Nötig: Pillow"""
+"""Zeichnet das Programmsymbol (assets/icon.png/.ico/.icns) und den Auswahlpfeil. Nötig: Pillow"""
 import os
 import sys
 
@@ -61,6 +61,8 @@ for g in gr:
     symbol(g * 4 if g < 64 else g * 2).save("/tmp/_i.png") if g >= 40 else symbol(g).save("/tmp/_i.png")
     bilder.append(Image.open("/tmp/_i.png").convert("RGBA").resize((g, g), Image.LANCZOS))
 bilder[-1].save(os.path.join(AUS, "icon.ico"), sizes=[(g, g) for g in gr], append_images=bilder[:-1])
+symbol(1024).save("/tmp/_i.png")
+Image.open("/tmp/_i.png").convert("RGBA").save(os.path.join(AUS, "icon.icns"))
 pf = QImage(36, 24, QImage.Format_ARGB32)
 pf.fill(Qt.transparent)
 p = QPainter(pf)

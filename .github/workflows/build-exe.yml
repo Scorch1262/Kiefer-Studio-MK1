@@ -1,0 +1,144 @@
+name: Windows-exe und Mac-App bauen
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Pakete installieren
+        run: python -m pip install -r requirements.txt pyinstaller==6.22.3
+
+      - name: Version lesen
+        id: v
+        shell: bash
+        run: echo "nr=$(python -c 'from kieferstudio import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+
+      - name: exe bauen
+        run: python -m PyInstaller --noconfirm --clean Kiefer-Studio-MK1.spec
+
+      - name: Fertige exe prüfen
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist/Kiefer-Studio-MK1.exe" -ArgumentList "--selbsttest", "selbsttest.log" -PassThru
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); Write-Error "Selbsttest hängt"; exit 1 }
+          if (Test-Path selbsttest.log) { Get-Content selbsttest.log -Encoding utf8 }
+          if ($p.ExitCode -ne 0) { Write-Error "Selbsttest fehlgeschlagen"; exit 1 }
+
+      - name: ZIP packen
+        shell: pwsh
+        run: |
+          $n = "Kiefer-Studio-MK1-v${{ steps.v.outputs.nr }}-Windows"
+          New-Item -ItemType Directory -Force "paket/$n" | Out-Null
+          Copy-Item dist/Kiefer-Studio-MK1.exe, README.md, LIZENZEN.md "paket/$n/"
+          Copy-Item beispiele "paket/$n/beispiele" -Recurse
+          Copy-Item docs "paket/$n/docs" -Recurse
+          Compress-Archive -Path "paket/$n" -DestinationPath "$n.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kiefer-Studio-MK1-Windows
+          path: Kiefer-Studio-MK1-v${{ steps.v.outputs.nr }}-Windows.zip
+          if-no-files-found: error
+
+  mac:
+    # macos-latest läuft auf Apple-Chips (arm64), die App damit auf M1 und neuer
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: arm64
+          cache: pip
+
+      - name: Pakete installieren
+        run: python -m pip install -r requirements.txt pyinstaller==6.22.3
+
+      - name: Version lesen
+        id: v
+        run: echo "nr=$(python -c 'from kieferstudio import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: App bauen
+        run: python -m PyInstaller --noconfirm --clean Kiefer-Studio-MK1.spec
+
+      - name: App signieren und Signatur prüfen
+        run: |
+          codesign --force --deep --sign - dist/Kiefer-Studio-MK1.app
+          codesign --verify --deep --strict --verbose=1 dist/Kiefer-Studio-MK1.app
+          file dist/Kiefer-Studio-MK1.app/Contents/MacOS/Kiefer-Studio-MK1 | tee /dev/stderr | grep -q arm64
+
+      - name: Fertige App prüfen
+        timeout-minutes: 12
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          r=0
+          dist/Kiefer-Studio-MK1.app/Contents/MacOS/Kiefer-Studio-MK1 --selbsttest "$PWD/selbsttest.log" > /dev/null || r=$?
+          cat selbsttest.log
+          exit $r
+
+      - name: ZIP packen
+        run: |
+          n="Kiefer-Studio-MK1-v${{ steps.v.outputs.nr }}-Mac-Apple-Chip"
+          mkdir -p "paket/$n"
+          ditto dist/Kiefer-Studio-MK1.app "paket/$n/Kiefer-Studio-MK1.app"
+          cp README.md LIZENZEN.md "paket/$n/"
+          cp -R beispiele docs "paket/$n/"
+          ditto -c -k --sequesterRsrc --keepParent "paket/$n" "$n.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kiefer-Studio-MK1-Mac
+          path: Kiefer-Studio-MK1-v${{ steps.v.outputs.nr }}-Mac-Apple-Chip.zip
+          if-no-files-found: error
+
+  release:
+    # Ein Release je Versionsnummer. Scheitert nur einer der beiden Builds, kommt das andere Programm trotzdem heraus.
+    needs: [windows, mac]
+    if: ${{ !cancelled() && (needs.windows.result == 'success' || needs.mac.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: fertig
+          merge-multiple: true
+
+      - name: Release anlegen oder fehlende Datei nachreichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          t="v$(sed -n 's/^__version__ = "\(.*\)"/\1/p' kieferstudio/__init__.py)"
+          if gh release view "$t" >/dev/null 2>&1; then
+            da="$(gh release view "$t" --json assets --jq '.assets[].name')"
+            for f in fertig/*.zip; do
+              if echo "$da" | grep -qxF "$(basename "$f")"; then
+                echo "$(basename "$f") gibt es im Release $t schon - für ein neues die Versionsnummer in kieferstudio/__init__.py erhöhen."
+              else
+                gh release upload "$t" "$f"
+              fi
+            done
+          else
+            gh release create "$t" fertig/*.zip --title "Kiefer-Studio-MK1 $t" --target "$GITHUB_SHA" --generate-notes
+          fi

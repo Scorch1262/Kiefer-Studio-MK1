@@ -9,13 +9,15 @@ from .anatomie import muskel_index
 from .mechanik import Lage, kraft_laenge
 
 PROGRAMME = [
-    ("einsetzen", "Schiene einsetzen", 17.0),
+    ("einsetzen", "Einsetzen", 17.0),
     ("pressen", "Zubeißen", 3.2),
     ("knirschen", "Knirschen seitlich", 6.4),
     ("vorschub", "Knirschen vor", 4.4),
     ("oeffnen", "Öffnen", 4.6),
     ("ueberlastung", "Überlastung", 6.4),
+    ("nacken", "Nacken", 19.0),
 ]
+LANG = {"einsetzen": "Schiene einsetzen", "nacken": "Kiefer → Nacken"}      # ausführliche Namen
 DAUER = {k: d for k, _n, d in PROGRAMME}
 
 
@@ -32,6 +34,10 @@ class Zustand:
     differenz: float = 0.0                        # 0..1: Überblenden auf „Veränderung“
     geist: float = 0.0                            # Ausgangslage einblenden
     leuchten: float = 0.0                         # Überlastete Teile hervorheben (0..1, pulsierend)
+    stufe: int = 0                                # Kiefer → Nacken: 1 Biss, 2 Kaumuskeln, 3 Halsmuskeln, 4 Halswirbel
+    kau: float = 0.0                              # so weit ist der Seitenunterschied der Kaumuskeln zu sehen (0..1)
+    hals: float = 0.0                             # Mitspannen der Halsmuskeln (0..1)
+    wirbel: float = 0.0                           # Ausweichen der Halswirbel (0..1)
 
 
 def weich(x):
@@ -100,6 +106,8 @@ class Bewegung:
                            text="Öffnen" if auf else "Schließen")
         if programm == "ueberlastung":
             return self._ueberlastung(t, variante)
+        if programm == "nacken":
+            return self._nacken(t, variante)
         # Knirschen
         if programm == "knirschen":
             u = t / d
@@ -127,6 +135,19 @@ class Bewegung:
                        kontakt=variante if zu > 0.985 else "",
                        leuchten=float(halt * (0.80 + 0.20 * np.cos(2 * np.pi * (t - 1.7) / 1.2))),
                        text=f"Locker zubeißen · {self.v.locker_kraft:.0f} N")
+
+    def _nacken(self, t, variante):
+        """Vom Biss bis zu den Halswirbeln in vier Stufen. Die Texte mit den Werten setzt das Fenster ein."""
+        e = self.v.nacken[variante]
+        q, auf = e.lage.vektor(), e.lage.vektor() + self.offen(9.0) - self.offen(0)
+        ab = weich((t - 17.0) / 1.6)
+        zu = weich(t / 1.3) * (1 - weich((t - 17.6) / 1.2))
+        kau = weich((t - 3.6) / 1.5) * (1 - ab)
+        akt = self.grundton() * (1 - kau) + e.aktivierung * (0.2 * weich((t - 1.1) / 0.5) * (1 - ab) * (1 - kau) + kau)
+        stufe = 0 if t < 1.2 or t > 17.2 else 1 if t < 3.6 else 2 if t < 7.4 else 3 if t < 11.2 else 4
+        return self._z(q * zu + auf * (1 - zu), akt, schiene=1.0 if variante == "mit" else 0.0,
+                       kontakt=variante if zu > 0.985 else "", stufe=stufe, kau=float(kau),
+                       hals=float(weich((t - 7.4) / 1.8) * (1 - ab)), wirbel=float(weich((t - 11.4) / 2.6) * (1 - ab)))
 
     def _andruck(self, q, p):
         """Ohne Druck stehen die Zähne gerade so in Kontakt, unter Druck setzen sie sich."""
@@ -184,6 +205,24 @@ class Bewegung:
             return np.zeros(len(self.k.muskeln))
         a, b = self.v.ohne.muskelkraft, self.v.mit.muskelkraft
         return np.where(self.k.schliesser, (b - a) / np.maximum(a, 1.0), 0.0)
+
+
+# Kamerafahrt zu „Kiefer → Nacken“: Zeit, dann Blickpunkt, Abstand, Drehung (hinterer Teil für die rechte Seite), Neigung
+FAHRT = [(0.0, (0, 52, -34, 330, 46, 2)), (3.4, (0, 52, -34, 330, 52, 2)), (5.2, (0, 14, -10, 560, 66, 3)),
+         (7.2, (0, 14, -10, 560, 72, 3)), (9.4, (0, -6, -62, 900, 128, 5)), (11.2, (0, -6, -62, 900, 134, 5)),
+         (13.6, (0, -24, -62, 700, 172, 4)), (16.9, (0, -24, -62, 700, 186, 4)), (19.0, (0, 52, -34, 330, 46, 2))]
+
+
+def kamerafahrt(t, seite=1):
+    """Kameraeinstellung zur Zeit t. seite: +1 zeigt die rechte, -1 die linke Kopfseite."""
+    t = t % DAUER["nacken"]
+    i = max(j for j, (a, _k) in enumerate(FAHRT) if a <= t)
+    i = min(i, len(FAHRT) - 2)
+    (a, von), (b, bis) = FAHRT[i], FAHRT[i + 1]
+    x = weich((t - a) / (b - a))
+    k = np.array(von, float) * (1 - x) + np.array(bis, float) * x
+    k[4] *= seite
+    return k
 
 
 def kapazitaet(k, laenge):

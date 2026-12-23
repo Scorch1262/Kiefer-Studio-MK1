@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 HIER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HIER)
 from kieferstudio.ansicht3d import oberflaechenformat     # noqa: E402
+from kieferstudio.bewegung import kamerafahrt             # noqa: E402
 from kieferstudio.fenster import Hauptfenster             # noqa: E402
 from kieferstudio.thema import QSS                         # noqa: E402
 
@@ -99,18 +100,32 @@ w.resize(1560, 1000)
 w.var_knopf["ohne"].click()
 bei(2.9)
 fenster("ueberlastung")
-# Erweitertes Modell: Übersicht und Kiefermuskeln beim Öffnen
-w.zeige_modell(True, True)
+# Kiefer → Nacken: Fenster im Vergleich und die vier Stufen als Bildreihe
+w.prog_knopf["nacken"].click()
+w.var_knopf["geteilt"].click()
+bei(15.5)
+warte(600)
+fenster("nacken")
+w.var_knopf["ohne"].click()
+stufen = []
+for t in (2.9, 6.6, 10.4, 15.5):
+    b, leg, _n = w.szene("nacken", "ohne", t)
+    w.ansicht.standbild(1000, 1000, 1.45, b, leg, 1, kamerafahrt(t, w.fahrt_seite("ohne"))).save("/tmp/_bild.png")
+    stufen.append(Image.open("/tmp/_bild.png").convert("RGB").resize((560, 560), Image.LANCZOS))
+r = Image.new("RGB", (560 * 4 + 30, 560), (24, 29, 36))
+for i, im in enumerate(stufen):
+    r.paste(im, (i * 570, 0))
+r.save(os.path.join(AUS, "nacken_stufen.png"))
+# Erweitertes Modell: Übersicht und Muskeln beim Öffnen
 w.prog_knopf["oeffnen"].click()
+w.zeige_modell(True, True)
 w.var_knopf["mit"].click()
 w.ansicht.blick("schraeg", True)
 bei(1.2)
 fenster("erweitert")
-w.h_weit["platysma"].setChecked(False)
-w.ansicht.kam.setzen([0, 22, -62, 390, 58, -6])
+w.ansicht.kam.setzen([0, 4, -70, 660, 62, 0])
 bei(1.7)
 bild("kiefermuskeln")
-w.h_weit["platysma"].setChecked(True)
 w.zeige_modell(False, True)
 w.prog_knopf["pressen"].click()
 # Bereich „Schiene schleifen“: zwei Versionen zur Schiene mit Frühkontakt

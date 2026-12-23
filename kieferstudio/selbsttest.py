@@ -43,6 +43,12 @@ def pruefen(schreibe):
     soll("Beißkraft mit Schiene", abs(v.mit.bisskraft - 250) < 5, f"{v.mit.bisskraft:.1f} N")
     soll("Bisshebung", 2.5 < v.hebung_front < 6, f"{v.hebung_front:.2f} mm")
     soll("Kräftegleichgewicht", max(v.ohne.rest, v.mit.rest) < 0.5, f"{max(v.ohne.rest, v.mit.rest):.3f} N")
+    from . import nacken
+    from .rumpf import Rumpf
+    kette = nacken.Halskette(Rumpf.laden(), f.anat.skala)
+    b = {z: nacken.befund(kette, f.k, e, f.kontaktbereich(e)) for z, e in v.nacken.items()}
+    soll("Kiefer und Nacken: gleichmäßiger Biss lässt die Wirbel stehen", not b["ohne"].einseitig and b["ohne"].groesste()[1] < 0.1,
+         f"Unterschied {b['ohne'].unterschied * 100:+.1f} %, Versatz {b['ohne'].groesste()[1]:.2f} mm")
     soll("Knirschbewegungen", len(v.knirschen) == 6 and all(np.isfinite(L).all() for _, L in v.knirschen.values()))
 
     f.setze_scan("ok", lade_stl(os.path.join(o, "Beispiel_Oberkiefer_zu_hoher_Zahn.stl"))[0])
@@ -55,6 +61,10 @@ def pruefen(schreibe):
     soll("Überlastung: Masseter auf der Seite des hohen Zahns", mu[1] > 0.2 and mu[0] < 0.1,
          f"rechts {mu[0] * 100:+.0f} %, links {mu[1] * 100:+.0f} %")
     soll("Schiene gleicht den hohen Zahn aus", max(ge2.max(), mu2[:12].max()) < 0.2)
+
+    b = nacken.befund(kette, f.k, v.nacken["ohne"], f.kontaktbereich(v.nacken["ohne"]))
+    soll("Kiefer und Nacken: hoher Zahn links zieht den Hals nach links", b.einseitig and b.weg[1, 0] < -0.05
+         and b.groesste()[1] < 1, f"{nacken.NAMEN[b.groesste()[0]]} {b.groesste()[1]:.2f} mm, {b.groesste()[2]:.2f} Grad")
 
     S = f.schliff_vorbereiten()
     k, z = S.k, f.schienenrahmen()[2]
@@ -123,13 +133,38 @@ def pruefen(schreibe):
     z = w.werte_tabelle() if w.v is not None else []
     soll("Wertetabelle", len(z) > 60, f"{len(z)} Zeilen")
     for p, d in (("einsetzen", 17), ("knirschen", 6.4), ("vorschub", 4.4), ("oeffnen", 4.6), ("pressen", 3.2),
-                 ("ueberlastung", 6.4)):
+                 ("ueberlastung", 6.4), ("nacken", 19)):
         w.prog_knopf[p].setChecked(True)
         w._last_ansicht()
         for i in range(12):
             w.zeit = d * i / 12
             w._zeichnen(True)
-    soll("Alle Animationen", len(w.ansicht.bilder) == 2 and "Kiefergelenk" in str(w.lt.zeilen))
+        if p == "ueberlastung":
+            zwei = len(w.ansicht.bilder) == 2 and "Kiefergelenk" in str(w.lt.zeilen)
+    soll("Alle Animationen", zwei and w.ansicht.weit and "Halsmuskeln" in w.t_nacken.text())
+    w.zeit = 15.0
+    w._zeichnen(True)
+    M = w.ansicht.bilder[0].wirbel
+    soll("Animation Kiefer → Nacken", M.shape == (9, 4, 4) and np.array_equal(M[8], np.eye(4)) and "4  Hals" in
+         w.ansicht.bilder[0].zustand.text, w.ansicht.bilder[0].zustand.text)
+    w.prog_knopf["pressen"].setChecked(True)
+    w._last_ansicht()
+    soll("Danach wieder das Kopfmodell", not w.ansicht.weit)
+    from PySide6.QtGui import QColor, QImage
+
+    from . import video
+    with tempfile.TemporaryDirectory() as ordner:
+        for endung in video.ENDUNGEN:
+            ziel = os.path.join(ordner, "Probe" + endung)
+            s = video.Schreiber(ziel, 640, 360, 30)
+            for i in range(15):
+                im = QImage(640, 360, QImage.Format_RGB32)
+                im.fill(QColor(255, 184, 17 * i))
+                s.bild(video.als_feld(im))
+            s.fertig()
+            with s.av.open(ziel) as d:
+                n = sum(1 for _ in d.decode(video=0))
+            soll(f"Video als {endung[1:].upper()}", n == 15, f"{n} Bilder, {os.path.getsize(ziel) / 1000:.0f} kB")
     # Ziehen nach rechts muss das Modell nach rechts drehen
     a = w.ansicht
     a.bilder = []
@@ -177,10 +212,10 @@ def pruefen(schreibe):
     w.zeit = 1.9
     w._zeichnen(True)
     sp = a.bilder[0].spannung
-    soll("Erweitertes Modell", len(a.objekte) == kopf + 95 and a.sicht["rumpf"] == 1 and len(sp) == 32 and sp[22:].max() > 0.2,
-         f"{len(a.objekte)} Teile, Zungenbeinmuskeln beim Öffnen bis {sp[22:].max() * 100:.0f} %")
+    soll("Erweitertes Modell", len(a.objekte) == kopf and a.sicht["rumpf"] == 1 and len(sp) == 54 and sp[22:32].max() > 0.2,
+         f"{len(a.objekte)} Teile, Zungenbeinmuskeln beim Öffnen bis {sp[22:32].max() * 100:.0f} %")
     w.zeige_modell(False, True)
-    soll("Zurück zum Kopf", a.sicht["rumpf"] == a.sicht["mimik"] == a.sicht["hals"] == 0 and a.kam.abstand < 700)
+    soll("Zurück zum Kopf", a.sicht["rumpf"] == a.sicht["nacken"] == a.sicht["hals"] == 0 and a.kam.abstand < 700)
     w.r_muskel.setValue(0)
     soll("Muskeln unsichtbar", a.sicht["muskel"] == 0 and w.r_sicht["muskel"].value() == 0)
     w.close()

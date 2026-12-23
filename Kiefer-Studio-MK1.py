@@ -20,6 +20,8 @@ def main():
     from kieferstudio.fenster import Hauptfenster, dunkle_titelleiste
     from kieferstudio.thema import QSS
 
+    if sys.platform == "darwin":
+        os.environ.setdefault("QT_FONT_DPI", "96")      # sonst fällt die Schrift auf dem Mac ein Viertel kleiner aus
     if "--software" in sys.argv:
         os.environ["QT_OPENGL"] = "software"
         QCoreApplication.setAttribute(Qt.AA_UseSoftwareOpenGL)

@@ -309,6 +309,63 @@ class LastTabelle(QWidget):
                 p.drawText(r, Qt.AlignCenter, f"{zahl(w * 100, 0, True)} %")
 
 
+class WirbelBild(QWidget):
+    """Kopf und Halswirbel von hinten gesehen, Ausweichen zur Seite vergrößert. Rechts im Bild ist rechts am Körper."""
+    ABSTAND, HOEHE = 21.0, 222
+
+    def __init__(self, eltern=None):
+        super().__init__(eltern)
+        self.befunde, self.faktor = [], 1.0
+        self.setFixedHeight(self.HOEHE)
+        self.setAccessibleName("Halswirbel von hinten")
+        self.setToolTip("Halswirbelsäule von hinten: C1 (Atlas) bis C7 auf dem 1. Brustwirbel.\nGestrichelt: ohne Muskelzug")
+
+    def setze(self, ohne, mit, faktor):
+        self.befunde = [(n, b) for n, b in (("ohne Schiene", ohne), ("mit Schiene", mit)) if b is not None]
+        self.faktor = faktor
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        n = max(len(self.befunde), 1)
+        W = self.width() / n
+        f = QFont(self.font())
+        f.setPointSizeF(8)
+        p.setFont(f)
+        groesste = max([1e-9] + [float(np.abs(b.weg[1:, 0]).max()) for _n, b in self.befunde])
+        for j, (name, b) in enumerate(self.befunde):
+            x0 = W * j
+            m = x0 + W / 2 + 6
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T.FELD))
+            p.drawRoundedRect(QRectF(x0 + (3 if j else 0), 0, W - 3, self.HOEHE), 5, 5)
+            p.setPen(QColor(T.GEDAEMPFT))
+            p.drawText(QRectF(x0, 5, W, 14), Qt.AlignCenter, name)
+            p.drawText(QRectF(x0 + 10, self.HOEHE - 19, 40, 14), Qt.AlignLeft, "links")
+            p.drawText(QRectF(x0 + W - 50, self.HOEHE - 19, 40, 14), Qt.AlignRight, "rechts")
+            p.setPen(QPen(QColor(T.LINIE2), 1, Qt.DashLine))
+            p.drawLine(QPointF(m, 26), QPointF(m, self.HOEHE - 24))
+            for i in range(9):
+                y = 34 + self.ABSTAND * i
+                w = b.weg[i] * self.faktor if i < 8 else np.zeros(3)
+                x = float(np.clip(w[0] * 1.35, -W / 2 + 34, W / 2 - 34))
+                breit, hoch = (54, 15) if i == 0 else (40 + 1.2 * i, 12)
+                p.save()
+                p.translate(m + x, y)
+                p.rotate(float(w[1]))
+                s = 0.0 if i in (0, 8) or not b.einseitig else abs(b.weg[i, 0]) / groesste
+                a, z = QColor("#C9BFAE"), QColor(T.AMBER)
+                fw = QColor.fromRgbF(*(q * (1 - s) + r * s for q, r in zip(a.getRgbF()[:3], z.getRgbF()[:3])))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor("#6B7280") if i in (0, 8) else fw)
+                p.drawRoundedRect(QRectF(-breit / 2, -hoch / 2, breit, hoch), 5, 5)
+                p.setPen(QColor(T.TEXT if i in (0, 8) else T.BG))
+                p.drawText(QRectF(-breit / 2, -hoch / 2, breit, hoch), Qt.AlignCenter,
+                           "Kopf" if i == 0 else "T1" if i == 8 else f"C{i}")
+                p.restore()
+
+
 class GelenkDiagramm(QWidget):
     """Kondylenbahn beider Seiten in der Seitenansicht (vorn = rechts im Bild)."""
 

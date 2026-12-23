@@ -1,4 +1,4 @@
-"""Erweitertes Modell: Wirbelsäule und oberer Brustkorb, alle Muskeln am Kiefer, Kräfte am Zungenbein.
+"""Erweitertes Modell: Wirbelsäule und oberer Brustkorb, Zungenbein-, Hals- und Nackenmuskeln, Kräfte am Zungenbein.
 
 3D-Daten: BodyParts3D, (c) The Database Center for Life Science, CC BY 4.0 (bearbeitet)."""
 from __future__ import annotations
@@ -7,9 +7,8 @@ import itertools
 import os
 
 import numpy as np
-from scipy import ndimage
 
-from .anatomie import SEITEN, Teil, datenordner, muskel_index, verformung
+from .anatomie import SEITEN, Teil, datenordner, muskel_index
 from .netz import eckpunkt_normalen
 
 SPANNUNG_MAX = 0.40        # Muskelkraft je Querschnitt in N/mm² (= 40 N/cm²), übliche Annahme
@@ -20,98 +19,49 @@ VORN_HINTEN, GLEICHMASS = 0.15, 5.0
 OEFFNER = ("digast_v", "geniohyoid", "mylohyoid")      # ziehen das Zungenbein zum Unterkiefer
 
 
-class Rumpf:
-    """Teile und Wirklinien in Schädelkoordinaten, unskaliert."""
+# Hals- und Nackenmuskeln, die beim Zubeißen mitspannen. Reihenfolge wie in rumpf.npz, Farbnummern hinter dem Zungenbein.
+HALSMUSKELN = ["scm", "trapezius", "levator", "splenius_cap", "splenius_cerv", "semisp_cap", "semisp_cerv", "rectus_maj",
+               "rectus_min", "obliquus_sup", "obliquus_inf"]
 
-    def __init__(self, teile, linien, querschnitt):
-        self.teile, self.linien, self.querschnitt = teile, linien, querschnitt
+
+class Rumpf:
+    """Teile, Wirklinien und Rechendaten der Halswirbelsäule in Schädelkoordinaten, unskaliert."""
 
     @classmethod
     def laden(cls, pfad=None):
         pfad = pfad or os.path.join(datenordner(), "assets", "rumpf.npz")
+        self = cls()
         with np.load(pfad) as D:
-            teile = []
+            self.teile = []
             for eintrag in D["teile"]:
                 name, gruppe, titel, info = str(eintrag).split("|")
                 lo, hi = D[name + "_g"].astype(np.float64)
                 V = (D[name + "_v"] / 65535.0 * (hi - lo) + lo).astype(np.float32)
                 F = D[name + "_f"].astype(np.int32)
-                w = p = None
-                if name + "_w" in D:
-                    w = D[name + "_w"] / 255.0
+                p = None
+                if name + "_s" in D:
                     s = D[name + "_s"] / 255.0                       # Sehnenanteil
                     p = np.stack([1 - s, s, 0 * s], 1)
-                t = Teil(name, gruppe, V, F, eckpunkt_normalen(V, F), D[name + "_a"] / 255.0, w, p)
+                t = Teil(name, gruppe, V, F, eckpunkt_normalen(V, F), D[name + "_a"] / 255.0, None, p)
                 t.titel, t.info = titel, info
-                teile.append(t)
+                t.h = (D[name + "_h"] / 31.0).astype(np.float32)     # 0 = Kopf, 1–7 = Halswirbel, 8 = steht still
+                self.teile.append(t)
             namen = [str(n) for n in D["linien_namen"]]
-            return cls(teile, dict(zip(namen, D["linien"].astype(float))), dict(zip(namen, D["querschnitt"].astype(float))))
+            self.linien = dict(zip(namen, D["linien"].astype(float)))
+            self.querschnitt = dict(zip(namen, D["querschnitt"].astype(float)))
+            assert [str(n) for n in D["nk_namen"]] == HALSMUSKELN
+            self.quer, self.strang = D["nk_quer"].astype(float), D["nk_strang"].astype(float)
+            self.gelenke, self.zentren = D["nk_gelenke"].astype(float), D["nk_zentren"].astype(float)
+        return self
 
-    def angepasst(self, anat, scans=None):
-        """Teile passend zum (an die Scans angepassten) Schädel: gleiche Größe, Gesichtsmuskeln folgen den Zahnreihen und
-        liegen außen auf den Scans. scans: deren Punkte in Schädelkoordinaten."""
+    def angepasst(self, anat):
+        """Teile in der Größe des (an die Scans angepassten) Schädels."""
         aus = []
-        ok, uk = anat.versatz
         for t in self.teile:
-            V, N = t.V * np.float32(anat.skala), t.N
-            if t.gruppe == "mimik":
-                w = t.w[:, None].astype(np.float32)
-                for vs, g in ((ok, 1 - w), (uk, w)):
-                    if vs is not None and len(vs[0]):
-                        V = V + verformung(V, *vs).astype(np.float32) * g
-                if V.shape and (ok is not None or uk is not None):
-                    N = eckpunkt_normalen(V, t.F)
-            n = Teil(t.name, t.gruppe, V, t.F, N, t.ao, t.w, t.p)
-            n.titel, n.info = t.titel, t.info
+            n = Teil(t.name, t.gruppe, t.V * np.float32(anat.skala), t.F, t.N, t.ao, None, t.p)
+            n.titel, n.info, n.h = t.titel, t.info, t.h
             aus.append(n)
-        if scans is not None and len(scans):
-            gesicht = [t for t in aus if t.gruppe == "mimik"]
-            for t, V in zip(gesicht, freilegen([t.V for t in gesicht], scans, anat.skala)):
-                if V is not t.V:
-                    t.V, t.N = V, eckpunkt_normalen(V, t.F)
         return aus
-
-
-def freilegen(muskeln, scan, skala, luft=0.8, hoechstens=12.0):
-    """Schiebt Gesichtsmuskeln nach außen, wo der Scan (Zahnfleisch, Umschlagfalte) sonst durch sie hindurchragt.
-
-    Gerechnet wird von der Mitte des Zahnbogens aus: je Richtung und Höhe die Ausdehnung des Scans und der innersten
-    Muskelschicht. Alle Schichten an einer Stelle wandern gleich weit, damit ihre Reihenfolge bleibt."""
-    mitte = np.array([0.0, 24.0 * skala])
-    zelle_w, zelle_z = np.radians(2.0), 1.5
-    alle = np.vstack(muskeln)
-    z0 = alle[:, 2].min() - 6
-    nw, nz = int(np.pi / zelle_w) + 1, int((np.ptp(alle[:, 2]) + 12) / zelle_z) + 1
-
-    def polar(P):
-        d = P[:, :2] - mitte
-        w = np.arctan2(d[:, 0], d[:, 1])                             # 0 = nach vorn
-        return np.linalg.norm(d, axis=1), (w + np.pi / 2) / zelle_w, (P[:, 2] - z0) / zelle_z
-
-    def feld(P, groesstes):
-        rr, a, b = polar(P)
-        i, j = np.round(a).astype(int), np.round(b).astype(int)
-        m = (i >= 0) & (i < nw) & (j >= 0) & (j < nz)
-        H = np.full((nw, nz), -np.inf if groesstes else np.inf)
-        (np.maximum if groesstes else np.minimum).at(H, (i[m], j[m]), rr[m])
-        return H
-
-    fehlt = feld(scan, True) + luft - feld(alle, False)
-    fehlt = np.where(np.isfinite(fehlt), np.clip(fehlt, 0, hoechstens), 0.0)
-    if fehlt.max() < 0.05:
-        return muskeln
-    fehlt = ndimage.gaussian_filter(ndimage.maximum_filter(fehlt, 5), 1.2, mode="nearest")
-    aus = []
-    for V in muskeln:
-        rr, a, b = polar(V)
-        s = ndimage.map_coordinates(fehlt, [a, b], order=1, mode="constant")
-        if s.max() < 0.02:
-            aus.append(V)
-            continue
-        W = V.copy()
-        W[:, :2] += ((V[:, :2] - mitte) / np.maximum(rr, 1.0)[:, None] * s[:, None]).astype(np.float32)
-        aus.append(W)
-    return aus
 
 
 class ZungenbeinKraft:

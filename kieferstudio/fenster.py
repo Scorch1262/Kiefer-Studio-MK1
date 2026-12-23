@@ -6,7 +6,7 @@ import sys
 import traceback
 
 import numpy as np
-from PySide6.QtCore import QElapsedTimer, QProcess, QSettings, QSize, QStandardPaths, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QProcess, QSettings, QSize, QStandardPaths, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar,
@@ -17,14 +17,16 @@ from . import thema as T
 from .anatomie import MUSKELN, Anatomie, datenordner, muskel_index
 from .ansicht3d import BLICKE, Ansicht3D, Bild, Objekt, hohlschattierung
 from .bausteine import (DateiKachel, GelenkDiagramm, Karte, Kennzahl, KontaktBild, LastTabelle, MuskelBalken,
-                        last_farbe, zahl)
-from .bewegung import DAUER, PROGRAMME, Bewegung
+                        WirbelBild, last_farbe, zahl)
+from .bewegung import DAUER, LANG, PROGRAMME, Bewegung, kamerafahrt
 from .fall import NAME, Fall, Meldung, PlatzierungsFehler
 from .mechanik import Lage
+from .nacken import KRAFT_KNIRSCHEN, MITSPANNEN, NAMEN, Halskette, befund, seiten, vergroesserung
 from .netz import NetzFehler, lade_stl
 from .platzierung import art_aus_name
-from .rumpf import ZUNGENBEIN, Rumpf, ZungenbeinKraft
+from .rumpf import HALSMUSKELN, ZUNGENBEIN, Rumpf, ZungenbeinKraft
 from .schleifen import SPUR, Schliff
+from .video import VideoDialog
 from .werkbank import Werkbank, wirkungstabelle
 
 HINWEIS = ("Mechanisches Rechenmodell zur Veranschaulichung – kein Medizinprodukt, ersetzt keine zahnärztliche "
@@ -48,23 +50,33 @@ UNTERSCHIED = [(0.0, (0.13, 0.86, 0.78)), (0.5, (0.45, 0.33, 0.33)), (1.0, (1.0,
 SPANN_MAX, DEHN_MAX = 0.80, 0.15
 # Ansicht „Überlastung“: Knochen durchscheinend, damit Gelenke und innere Muskeln sichtbar sind
 SICHT_LAST = {"schaedel": 0.20, "mandibula": 0.36, "zahnfleisch": 0.45, "muskel": 1.0, "schiene": 0.72,
-              "mundboden": 0.0, "zaehne": 1.0, "rumpf": 0.0, "zunge": 0.0, "hals": 0.0, "platysma": 0.0, "mimik": 0.0}
-FLEISCH, SEHNE = (0.62, 0.37, 0.34), (0.84, 0.79, 0.72)      # Muskeln ohne berechnete Kraft, Sehnen
+              "mundboden": 0.0, "zaehne": 1.0, "rumpf": 0.0, "hals": 0.0, "nacken": 0.0}
+FLEISCH, SEHNE = (0.62, 0.37, 0.34), (0.84, 0.79, 0.72)
+# Ansicht „Kiefer → Nacken“: welche Seite zieht stärker?
+SEITENZUG = [(0.0, (0.16, 0.74, 0.68)), (0.5, (0.60, 0.22, 0.20)), (0.75, (0.95, 0.42, 0.16)), (1.0, (1.0, 0.68, 0.24))]
+KNOCHEN, AUSGEWICHEN = (0.86, 0.80, 0.69), (1.0, 0.62, 0.20)
+N_KAU, N_ZB, N_HALS = 2 * len(MUSKELN), 2 * len(ZUNGENBEIN), 2 * len(HALSMUSKELN)    # Reihenfolge der Muskelnummern
 RUMPF_LEISTE = [      # Schalter im erweiterten Modell: (Schlüssel, Beschriftung, Zeichengruppen, Hinweis)
     ("skelett", "Skelett", ("rumpf",), "Halswirbelsäule, obere Brustwirbel, Rippen, Brustbein, Schlüsselbeine, Schulterblätter"),
-    ("mund", "Mundboden", ("mundboden", "zunge"), "Digastricus, Mylohyoideus, Geniohyoideus, Genioglossus und oberer "
-                                                  "Schlundschnürer"),
+    ("mund", "Mundboden", ("mundboden",), "Digastricus, Mylohyoideus, Geniohyoideus"),
     ("hals", "Zungenbein", ("hals",), "Stylohyoideus, Sternohyoideus, Omohyoideus, Sternothyroideus, Thyrohyoideus – sie "
                                       "halten das Zungenbein, an dem die Mundöffner ziehen"),
-    ("platysma", "Platysma", ("platysma",), "Hautmuskel vom Unterkiefer über den Hals bis zum Schlüsselbein"),
-    ("mimik", "Gesicht", ("mimik",), "Gesichtsmuskeln mit Ansatz am Ober- oder Unterkiefer, zum Beispiel Buccinator und "
-                                     "Mentalis"),
+    ("nacken", "Hals und Nacken", ("nacken",), "Sternocleidomastoideus, Trapezius, Levator scapulae, Splenius, Semispinalis und "
+                                               "die kurzen Nackenmuskeln – sie spannen beim Zubeißen mit"),
 ]
 KURZ = {"Pterygoideus medialis": "Pterygoideus med.", "Masseter, oberflächlich": "Masseter, oberfl."}
 
 
 def _hex(fw):
     return "#" + "".join(f"{int(round(255 * min(max(c, 0), 1))):02X}" for c in fw)
+
+
+def _hoehe_fest(*texte):
+    """Höhe umbrechender Texte in der rechten Spalte sofort festlegen – in frisch eingeblendeten Karten kommt sie sonst zu spät."""
+    for w in texte:
+        w.setFixedHeight(w.heightForWidth(290) if w.wordWrap() else w.sizeHint().height())
+    for _ in range(4):                                                   # Karte → Spalte → Rollbereich, jeweils ein Durchgang
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest.value)
 
 
 # --------------------------------------------------------------------------- Hintergrundarbeit
@@ -127,22 +139,17 @@ def objekte_bauen(fall: Fall):
 
 
 def rumpf_objekte(fall):
-    """Zeichenobjekte des erweiterten Modells: Wirbelsäule, Brustkorb und die weiteren Muskeln am Kiefer."""
+    """Zeichenobjekte des erweiterten Modells: Wirbelsäule, Brustkorb, Zungenbein-, Hals- und Nackenmuskeln."""
     aus = []
-    n = 2 * len(MUSKELN)
-    # Muskeln liegen außen auf den Scans, aber nicht außen um einen Gipssockel herum
-    scans = [fall.anzeigenetz(k)[0].bewegt(fall.matrix(k)).V for k in ("ok", "uk") if fall.scan[k] is not None]
-    for t in fall.rumpf.angepasst(fall.anat, np.vstack(scans) if scans else None):
+    for t in fall.rumpf.angepasst(fall.anat):
         name = "rumpf_" + t.name
-        if t.w is None:
+        if t.p is None:
             aus.append(Objekt(name, "rumpf", "fest", t.V, t.F, t.N, t.ao, glanz=0.08 if t.gruppe == "knochen" else 0.2,
-                              farbe=(0.86, 0.80, 0.69) if t.gruppe == "knochen" else (0.66, 0.74, 0.76), titel=t.titel))
+                              farbe=KNOCHEN if t.gruppe == "knochen" else (0.66, 0.74, 0.76), titel=t.titel, h=t.h))
             continue
-        muskel = None
-        if t.name[:-2] in ZUNGENBEIN:
-            muskel = (n + 2 * ZUNGENBEIN.index(t.name[:-2]) + "RL".index(t.name[-1]), None, None)
-        aus.append(Objekt(name, t.gruppe, "muskel", t.V, t.F, t.N, t.ao, t.w, t.p, FLEISCH, 0.12, 0, muskel, farbe2=SEHNE,
-                          sehne=0.0, titel=t.titel, info=t.info))
+        i = N_KAU + 2 * (ZUNGENBEIN + HALSMUSKELN).index(t.name[:-2]) + "RL".index(t.name[-1])
+        aus.append(Objekt(name, t.gruppe, "muskel", t.V, t.F, t.N, t.ao, None, t.p, FLEISCH, 0.12, 0, (i, None, None),
+                          farbe2=SEHNE, sehne=0.0, titel=t.titel, info=t.info, h=t.h))
     return aus
 
 
@@ -197,6 +204,9 @@ def wirkung(v, k):
 class Hauptfenster(QMainWindow):
     _form_gezeigt = _form_karten = None                  # Form der Schiene im 3D-Modell / in den Höhenkarten
     _sperren = False
+    _sonder = None                                       # „ueberlastung“ oder „nacken“: eigene Karte und Kamera
+    _kam_vorher = None
+    _war_kopf = False                                    # „Nacken“ hat das erweiterte Modell nur für sich eingeschaltet
 
     def __init__(self, mit_3d=True):
         super().__init__()
@@ -320,14 +330,17 @@ class Hauptfenster(QMainWindow):
         self.bereich.idClicked.connect(self.zeige_bereich)
         h.addStretch(1)
         self.b_bild = QPushButton("Bild speichern")
-        self.b_bild.setToolTip("Aktuelle 3D-Ansicht als PNG speichern (Strg+S)")
+        self.b_bild.setToolTip(f"Aktuelle 3D-Ansicht als PNG speichern ({T.STRG}S)")
         self.b_bild.clicked.connect(self.bild_speichern)
+        self.b_video = QPushButton("Video …")
+        self.b_video.setToolTip("Die Animation als Video speichern (MP4 oder MOV)")
+        self.b_video.clicked.connect(self.video_speichern)
         self.b_csv = QPushButton("Werte speichern")
         self.b_csv.setToolTip("Alle berechneten Werte als CSV-Tabelle für Excel speichern")
         self.b_csv.clicked.connect(self.werte_speichern)
         self.b_info = QPushButton("Info")
         self.b_info.clicked.connect(self._info)
-        for x in (self.b_bild, self.b_csv, self.b_info):
+        for x in (self.b_bild, self.b_video, self.b_csv, self.b_info):
             h.addWidget(x)
         return k
 
@@ -575,8 +588,8 @@ class Hauptfenster(QMainWindow):
         self.modell.setExclusive(True)
         self.modell_knopf = []
         for i, (n, tipp) in enumerate((("Kopf", "Nur Schädel, Unterkiefer und Kaumuskeln"),
-                                       ("Erweitert", "Zusätzlich Wirbelsäule und Brustkorb bis zur Mitte sowie alle Muskeln, "
-                                                     "die am Kiefer ansetzen oder über das Zungenbein mit ihm verbunden sind"))):
+                                       ("Erweitert", "Zusätzlich Wirbelsäule und Brustkorb bis zur Mitte sowie die Muskeln "
+                                                     "an Zungenbein, Hals und Nacken, die von der Kieferstellung abhängen"))):
             b = QPushButton(n)
             b.setObjectName("chip")
             b.setCheckable(True)
@@ -586,7 +599,7 @@ class Hauptfenster(QMainWindow):
             self.modell.addButton(b, i)
             self.modell_knopf.append(b)
             g.addWidget(b)
-        self.modell.idClicked.connect(lambda i: self.zeige_modell(i == 1))
+        self.modell.idClicked.connect(self._modell_gewaehlt)
         h.addLayout(g)
         l = QLabel("Muskeln")
         l.setObjectName("gedaempft")
@@ -640,6 +653,7 @@ class Hauptfenster(QMainWindow):
         self.ansicht.Rb = self.fall.basis.Rb
         self.ansicht.dateien.connect(self._dateien_abgelegt)
         self.ansicht.fehler.connect(self._grafik_fehler, Qt.QueuedConnection)
+        self.ansicht.beruehrt.connect(self._kamera_beruehrt)
         self.ansicht.hinweis = ""
         v.addWidget(self.ansicht, 1)
         if not mit_3d:
@@ -661,6 +675,8 @@ class Hauptfenster(QMainWindow):
             b.setCheckable(True)
             b.setProperty("k", s)
             b.setFocusPolicy(Qt.TabFocus)
+            if s == "nacken":
+                b.setToolTip("Vom Biss über Kau- und Halsmuskeln bis zu den Halswirbeln")
             self.prog.addButton(b)
             self.prog_knopf[s] = b
             h.addWidget(b)
@@ -763,6 +779,47 @@ class Hauptfenster(QMainWindow):
         k.inhalt.addWidget(h)
         k.setVisible(False)
         self.karten_last = k
+        # ---- Vom Biss zu den Halswirbeln (nur in der Ansicht „Kiefer → Nacken“)
+        k = Karte("Kiefer → Nacken")
+        self.l_nacken = QLabel("")
+        self.l_nacken.setWordWrap(True)
+        self.l_nacken.setTextFormat(Qt.RichText)
+        k.inhalt.addWidget(self.l_nacken)
+        self.t_nacken = QLabel("")
+        self.t_nacken.setTextFormat(Qt.RichText)
+        self.t_nacken.setAccessibleName("Werte vom Biss bis zu den Halswirbeln")
+        k.inhalt.addWidget(self.t_nacken)
+        self.wb = WirbelBild()
+        k.inhalt.addWidget(self.wb)
+        l, self.r_knirsch = self._regler("Kraft beim Knirschen", 40, 400, int(KRAFT_KNIRSCHEN), lambda x: f"{x} N",
+                                         "Beißkraft auf allen Zähnen, mit der hier gerechnet wird")
+        self.r_knirsch.valueChanged.connect(lambda: self.sim_verz.start())
+        k.inhalt.addLayout(l)
+        l, self.r_mit = self._regler("Mitspannen der Halsmuskeln", 5, 35, int(MITSPANNEN * 100), lambda x: f"{x} %",
+                                     "Wie stark die Hals- und Nackenmuskeln im Verhältnis zu den Kaumuskeln mitspannen. "
+                                     "Gemessen wurden 2 bis 14 % ihrer Höchstkraft bei 50 bis 300 N Beißkraft – das "
+                                     "entspricht hier etwa 25 %.")
+        self.r_mit.valueChanged.connect(self._nacken_zeigen)
+        k.inhalt.addLayout(l)
+        l, self.r_gross = self._regler("Bewegung der Wirbel vergrößern", 1, 60, 40, lambda x: f"{x}-fach",
+                                       "Die berechneten Bewegungen sind kleiner als 1 mm und wären sonst nicht zu sehen. "
+                                       "Bei großen Ausschlägen vergrößert das Programm von selbst weniger.")
+        self.r_gross.valueChanged.connect(self._nacken_zeigen)
+        k.inhalt.addLayout(l)
+        self.h_fahrt = QCheckBox("Kamera fährt mit")
+        self.h_fahrt.setChecked(True)
+        self.h_fahrt.setToolTip("Zeigt nacheinander Zähne, Kaumuskeln, Nacken und Wirbel. Sobald du den Blick selbst "
+                                "änderst, bleibt die Kamera stehen.")
+        self.h_fahrt.toggled.connect(lambda: self._zeichnen(True))
+        k.inhalt.addWidget(self.h_fahrt)
+        h = QLabel("Gemessen ist, dass Hals- und Nackenmuskeln beim Pressen mitspannen. Dass ein schiefer Biss Halswirbel "
+                   "dauerhaft verschiebt oder ausrenkt, ist nicht belegt. Dass die stärker beißende Seite auch am Hals "
+                   "stärker zieht, nimmt das Modell an. Schon 0,1 bis 0,2 mm an einem Kontaktpunkt können die Seite umkehren.")
+        h.setObjectName("klein")
+        h.setWordWrap(True)
+        k.inhalt.addWidget(h)
+        k.setVisible(False)
+        self.karte_nacken = k
         k = Karte("Muskeln")
         self.l_muskel = QLabel("")
         self.l_muskel.setObjectName("klein")
@@ -813,7 +870,7 @@ class Hauptfenster(QMainWindow):
         for w in (self.h_kontakt, self.h_boden, self.h_werte, self.h_namen, self.h_geist, self.h_sockel):
             k.inhalt.addWidget(w)
         self.karten_biss = [erg, mus, gel, kon]
-        return self._spalte(330, [self.karten_last, erg, self.karte_version, mus, gel, kon, k])
+        return self._spalte(330, [self.karten_last, self.karte_nacken, erg, self.karte_version, mus, gel, kon, k])
 
     # ------------------------------------------------------------------ Dateien
     def _ordner(self):
@@ -1026,7 +1083,7 @@ class Hauptfenster(QMainWindow):
     def _lies_sim(self):
         self._sw = dict(beisskraft=float(self.r_kraft.value()), gleiche_kraft=self.c_vergl.currentIndex() == 0,
                         material=self.c_mat.currentData(), entspannung=self.r_ent.value() / 100,
-                        locker_kraft=float(self.r_locker.value()))
+                        locker_kraft=float(self.r_locker.value()), nacken_kraft=float(self.r_knirsch.value()))
         return self._sw
 
     def _simulieren(self, karten_neu):
@@ -1104,17 +1161,19 @@ class Hauptfenster(QMainWindow):
                 QApplication.restoreOverrideCursor()
         self.leiste_weit.setVisible(weit)
         self.h_boden.setEnabled(not weit)
-        last = self.prog.checkedButton().property("k") == "ueberlastung"
-        if last:                                                         # eigener Blick, nur den gemerkten anpassen
+        if self._sonder:                                                 # hat seinen eigenen Blick
             self.ansicht.weit = weit
-            self._kam_vorher = None
         else:
             self.ansicht.modell(weit, sofort)
         self._sicht_modell()
 
+    def _modell_gewaehlt(self, i):
+        self._war_kopf = False                                           # von Hand gewählt: nach „Nacken“ nicht zurückstellen
+        self.zeige_modell(i == 1)
+
     def _modell_umschalten(self):
         if self.seiten.currentIndex() == 0:
-            self.zeige_modell(not self.ansicht.weit)
+            self._modell_gewaehlt(0 if self.ansicht.weit else 1)
 
     def _sicht_modell(self, *_):
         """Welche Muskelgruppen und Knochen je nach Modell zu sehen sind."""
@@ -1128,14 +1187,35 @@ class Hauptfenster(QMainWindow):
             self._zeichnen(True)
         self.ansicht.update()
 
-    def _zungenbein(self, z):
-        """Anspannung der Zungenbeinmuskeln (nur im erweiterten Modell berechnet, sonst 0)."""
-        if self.fall.rumpf is None or not self.ansicht.weit:
-            return np.zeros(2 * len(ZUNGENBEIN))
-        merk = self.__dict__.get("_zb")
+    def _rumpf_mechanik(self):
+        """(Kräfte am Zungenbein, Halswirbelsäule) passend zum aktuellen Kiefermodell oder None."""
+        if self.fall.rumpf is None:
+            return None
+        merk = self.__dict__.get("_rm")
         if merk is None or merk[0] is not self.fall.k:
-            merk = self._zb = self.fall.k, ZungenbeinKraft(self.fall.rumpf, self.fall.k, self.fall.anat.skala)
-        return merk[1].anspannung(z.kraft)
+            r, s = self.fall.rumpf, self.fall.anat.skala
+            merk = self._rm = self.fall.k, ZungenbeinKraft(r, self.fall.k, s), Halskette(r, s)
+        return merk[1:]
+
+    def _zusatz(self, z):
+        """Anspannung der Zungenbein-, Hals- und Nackenmuskeln (nur im erweiterten Modell berechnet, sonst 0)."""
+        m = self._rumpf_mechanik() if self.ansicht.weit else None
+        if m is None:
+            return np.zeros(N_ZB + N_HALS)
+        hals = seiten(self.fall.k, z.akt) * self.r_mit.value() / 100
+        return np.concatenate([m[0].anspannung(z.kraft), np.tile(hals, len(HALSMUSKELN))])
+
+    def nacken_befunde(self):
+        """{'ohne'|'mit': Nackenbefund} – vom Biss bis zu den Halswirbeln."""
+        m = self._rumpf_mechanik()
+        if m is None or self.v is None:
+            return {}
+        kennung = self.v, self.r_mit.value()
+        merk = self.__dict__.get("_nb")
+        if merk is None or merk[0][0] is not kennung[0] or merk[0][1] != kennung[1]:
+            merk = self._nb = kennung, {z: befund(m[1], self.fall.k, e, self.fall.kontaktbereich(e), kennung[1] / 100)
+                                        for z, e in self.v.nacken.items()}
+        return merk[1]
 
     def _objekte_setzen(self, objekte):
         if self.fall.rumpf is not None and not any(o.name.startswith("rumpf_") for o in objekte):
@@ -1177,6 +1257,7 @@ class Hauptfenster(QMainWindow):
             self.zeit = 0.0
         self._last_ansicht()
         self._ergebnis()
+        self._nacken_zeigen()
         self._schalter()
         self._melde("Fertig berechnet")
         self._zeichnen(True)
@@ -1202,6 +1283,7 @@ class Hauptfenster(QMainWindow):
         """0 = Simulation, 1 = Schiene schleifen."""
         self.bereich_knopf[i].setChecked(True)
         self.seiten.setCurrentIndex(i)
+        self._schalter()
         self._uhr.restart()
         if i == 1:
             self._schliff_fuer = None
@@ -1372,12 +1454,13 @@ class Hauptfenster(QMainWindow):
         self.b_einrasten.setEnabled(frei and beide)
         self.b_neu.setEnabled(frei and (scans or self.fall.schiene is not None))
         self.prog_knopf["einsetzen"].setEnabled(mit)
-        self.prog_knopf["einsetzen"].setToolTip("" if mit else "Zuerst eine Knirschschiene laden")
+        self.prog_knopf["einsetzen"].setToolTip(LANG["einsetzen"] if mit else "Zuerst eine Knirschschiene laden")
         ein = self.prog.checkedButton().property("k") == "einsetzen"
         self.var_knopf["ohne"].setEnabled(not ein)
         self.var_knopf["mit"].setEnabled(mit and not ein)
         self.var_knopf["geteilt"].setEnabled(mit and not ein)
         self.b_csv.setEnabled(self.v is not None)
+        self.b_video.setEnabled(frei and self.bew is not None and self.seiten.currentIndex() == 0)
         da = self.fall.schiene is not None
         self.c_version.setEnabled(da and self.fall.schliff is not None and not getattr(self, "_sperren", False))
         self.b_schleifen.setEnabled(da)
@@ -1526,6 +1609,15 @@ class Hauptfenster(QMainWindow):
         self.mb.setze(zeilen, 15.0 if dehn else 100.0)
 
     # ------------------------------------------------------------------ Animation
+    def animation_waehlen(self, prog, var):
+        """Animation und Ansicht einstellen, als wären die Knöpfe gedrückt worden."""
+        if self.prog.checkedButton().property("k") != prog:
+            self.prog_knopf[prog].setChecked(True)
+            self._programm_gewechselt()
+        if prog != "einsetzen":
+            self.var_knopf[var].setChecked(True)
+            self._zeichnen(True)
+
     def _programm_gewechselt(self):
         self.zeit = 0.0
         self._last_ansicht()
@@ -1533,24 +1625,42 @@ class Hauptfenster(QMainWindow):
         self._zeichnen(True)
 
     def _last_ansicht(self):
-        """Umschalten auf/von „Überlastung“: eigene Karte rechts und Seitenansicht beider Seiten."""
-        an = self.prog.checkedButton().property("k") == "ueberlastung"
-        if an != self.karten_last.isHidden():
+        """„Überlastung“ und „Kiefer → Nacken“ haben eine eigene Karte rechts und einen eigenen Blick."""
+        prog = self.prog.checkedButton().property("k")
+        neu, alt = prog if prog in ("ueberlastung", "nacken") else None, self._sonder
+        if neu == alt:
             return
-        self.karten_last.setVisible(an)
+        if alt is None:
+            self._kam_vorher = self.ansicht.kam.vektor(), self.ansicht.weit
+        self._sonder = neu
+        self.karten_last.setVisible(neu == "ueberlastung")
+        self.karte_nacken.setVisible(neu == "nacken")
         for k in self.karten_biss:
-            k.setVisible(not an)
-        self.c_farbe.setEnabled(not an)
-        for s, c in self.h_weit.items():                                 # hier zählen nur Gelenke und Kaumuskeln
-            c.setEnabled(s == "skelett" or not an)
-        if an:
-            self._kam_vorher = self.ansicht.kam.vektor()
+            k.setVisible(neu is None)
+        self.c_farbe.setEnabled(neu is None)
+        for s, c in self.h_weit.items():                                 # bei „Überlastung“ zählen nur Gelenke und Kaumuskeln
+            c.setEnabled(s == "skelett" or neu != "ueberlastung")
+        if alt == "nacken" and self._war_kopf:
+            self.zeige_modell(False, True)
+        if neu == "ueberlastung":
             self.ansicht.blick("last", True)
-        elif getattr(self, "_kam_vorher", None) is not None:
+        elif neu == "nacken":
+            self._war_kopf = not self.ansicht.weit
             self.ansicht.nur_uk = False
-            self.ansicht.kam.setzen(self._kam_vorher)
-        elif not an:
-            self.ansicht.blick("schraeg", True)                          # Modell wurde in dieser Ansicht gewechselt
+            self.zeige_modell(True, True)
+            self.h_fahrt.setChecked(True)
+            self._nacken_zeigen()
+        else:
+            self.ansicht.nur_uk = False
+            kam, weit = self._kam_vorher
+            if weit == self.ansicht.weit:
+                self.ansicht.kam.setzen(kam)
+            else:
+                self.ansicht.blick("schraeg", True)                      # Modell wurde in dieser Ansicht gewechselt
+
+    def _kamera_beruehrt(self):
+        if self._sonder == "nacken" and self.h_fahrt.isChecked():
+            self.h_fahrt.setChecked(False)
 
     def _last_zeigen(self):
         """Tabelle und Text der Überlastung füllen."""
@@ -1561,6 +1671,7 @@ class Hauptfenster(QMainWindow):
         da = [x for x in da if x[2] is not None]
         if not da:
             self.l_last.setText("Für diesen Biss lässt sich kein Vergleich berechnen (zu wenige Seitenzähne).")
+            _hoehe_fest(self.l_last)
             self.lt.setze([], [], s)
             return
         zeilen = [("Kiefergelenk", [w for _, _, (_, g) in da for w in g])]
@@ -1586,9 +1697,151 @@ class Hauptfenster(QMainWindow):
                 satz = f'<b>{n}:</b> <span style="color:{T.TEAL}">nichts liegt über der Schwelle.</span>'
             saetze.append(satz)
         self.l_last.setText("<br><br>".join(saetze))
+        _hoehe_fest(self.l_last)
         self._zeichnen(True)
 
-    def _last_bilder(self, var):
+    # ------------------------------------------------------------------ Kiefer → Nacken
+    def _nacken_zeigen(self, *_):
+        """Text, Werte und Wirbelbild der Karte „Kiefer → Nacken“."""
+        B = self.nacken_befunde()
+        if not B or self._sonder != "nacken":
+            return
+        saetze, seite = [], lambda x: "rechts" if x > 0 else "links"
+        for z, n in (("ohne", "Ohne Schiene"), ("mit", "Mit Schiene")):
+            b = B.get(z)
+            if b is None:
+                continue
+            if b.einseitig:
+                nr, mm, _n, _d = b.groesste()
+                satz = (f'<b>{n}:</b> Die Kaumuskeln ziehen <span style="color:{T.AMBER}">{seite(b.unterschied)} '
+                        f'{zahl(2 * abs(b.unterschied) / (1 - abs(b.unterschied)) * 100, 0)} % stärker</span>. Spannt der Hals '
+                        f'genauso einseitig mit, weicht er dorthin aus, am meisten {NAMEN[nr]} mit {zahl(mm, 2)} mm.')
+            else:
+                satz = (f'<b>{n}:</b> <span style="color:{T.TEAL}">Beide Seiten ziehen fast gleich stark</span>, die Halswirbel '
+                        "bleiben in der Reihe.")
+            saetze.append(satz)
+        a, b = B["ohne"], B.get("mit")
+        if b is not None and b.einseitig and abs(b.unterschied) > abs(a.unterschied) + 0.01:
+            saetze.append(f"Mit Schiene ist der Biss einseitiger als ohne: Sie trifft vor allem {seite(b.kontakt_rechts - 0.5)} auf. "
+                          "Im Bereich „Schiene schleifen“ lässt sich ausprobieren, was das ändert.")
+        self.l_nacken.setText("<br><br>".join(saetze))
+        L = list(B.values())
+        paar = lambda x, n, e: f"{zahl(x[0], n)} / {zahl(x[1], n)} {e}"      # noqa: E731
+        zeilen = [("Beißkraft R / L", [paar((b.kontakt_rechts * 100, 100 - b.kontakt_rechts * 100), 0, "%") for b in L]),
+                  ("Kaumuskeln R / L", [paar(b.kau * 100, 1, "%") for b in L]),
+                  ("Halsmuskeln R / L", [paar(b.hals * 100, 1, "%") for b in L]),
+                  ("Zug am Hals R / L", [paar(b.zug, 0, "N") for b in L]),
+                  ("Druck auf die Wirbel", [f"+{zahl(b.druck, 0)} N" for b in L]),
+                  ("Größter Versatz", [f"{NAMEN[b.groesste()[0]]} {zahl(b.groesste()[1], 2)} mm" for b in L]),
+                  ("Größte Neigung", [f"{zahl(b.groesste()[2], 2)}°" for b in L])]
+        td = f'<td align="right" style="padding:2px 0 2px 10px; font-family:{T.MONO.replace(chr(34), chr(39))}">'
+        kopf = "".join(f'<td align="right" style="color:{T.GEDAEMPFT}; padding:0 0 3px 10px">{n}</td>'
+                       for n in ("ohne", "mit Schiene")[:len(L)])
+        self.t_nacken.setText(f'<table width="100%" cellspacing="0" style="font-size:8.5pt"><tr><td></td>{kopf}</tr>' + "".join(
+            f'<tr><td style="padding:2px 0">{n}</td>' + "".join(f"{td}{x}</td>" for x in w) + "</tr>" for n, w in zeilen)
+            + "</table>")
+        self.t_nacken.setToolTip("Muskelwerte in Prozent der Höchstkraft.\nDruck: was der Muskelzug zusätzlich zum Gewicht des "
+                                 "Kopfes (rund 45 N) auf die Halswirbel bringt.\nZum Vergleich: Zur Seite neigen lässt sich "
+                                 "der Hals um rund 45°.")
+        self.wb.setze(a, b, vergroesserung(L, self.r_gross.value()))
+        _hoehe_fest(self.l_nacken, self.t_nacken)
+        self._zeichnen(True)
+
+    def _nacken_bilder(self, var, t):
+        """(Bilder, Legende) der Ansicht „Kiefer → Nacken“."""
+        B, k, v = self.nacken_befunde(), self.fall.k, self.v
+        kette, s = self._rumpf_mechanik()[1], self.fall.anat.skala
+        faktor = vergroesserung(B.values(), self.r_gross.value())
+        grenze = max(0.10, np.ceil(max(abs(b.unterschied) for b in B.values()) * 20 - 1e-6) / 20)
+        weit = max(1e-9, max(np.abs(b.weg[1:, 0]).max() for b in B.values()))
+        ruhe = verlauf(0.05, SPANNUNG)
+        bilder = []
+        for vn in (["ohne", "mit"] if var == "geteilt" else [var]):
+            z, b, e = self.bew.zustand("nacken", t, vn), B[vn], v.nacken[vn]
+            # Farben: Unterschied zur anderen Seite, je Muskelpaar
+            d = np.zeros(N_KAU + N_ZB + N_HALS)
+            a = e.aktivierung.reshape(-1, 2)
+            m = a.mean(1)
+            x = np.where(m > 1e-6, (a[:, 0] - a[:, 1]) / np.maximum(2 * m, 1e-6), 0.0) * np.minimum(1.0, m / max(m.max() * 0.3, 1e-6))
+            x = x * k.schliesser[::2]
+            d[:N_KAU:2], d[1:N_KAU:2] = x, -x
+            d[N_KAU + N_ZB::2], d[N_KAU + N_ZB + 1::2] = b.unterschied, -b.unterschied
+            p = np.concatenate([np.where(k.schliesser, z.kau, 0.0), np.zeros(N_ZB), np.full(N_HALS, z.hals)])
+            farben = ruhe * (1 - p[:, None]) + verlauf(0.5 + 0.5 * d / grenze, SEITENZUG) * p[:, None]
+            glut = 0.55 * np.clip(d / grenze, 0, 1) * p
+            lam = z.laenge / k.l_ruhe
+            bauch = 1.7 * z.akt * k.schliesser + (1 / np.sqrt(np.maximum(lam, 0.5)) - 1) * 7.0
+            hals = np.tile(b.hals * z.hals, len(HALSMUSKELN))
+            spannung = np.concatenate([self.bew.anspannung(z), self._zusatz(z)[:N_ZB], hals])
+            # Halswirbel: bewegen, einfärben, Muskeln davor durchscheinend
+            # Jede Stufe zeigt nur, worum es geht: erst die Zähne, dann die Kaumuskeln, dann Hals und Wirbel
+            sicht = dict(self.ansicht.sicht)
+            sicht["muskel"] *= 0.16 + 0.84 * z.kau
+            for g, rest in (("nacken", 0.14), ("hals", 0.20)):
+                sicht[g] *= (0.16 + 0.84 * z.hals) * (1 - z.wirbel * (1 - rest))
+            M = kette.matrizen(b.weg, faktor * z.wirbel)
+            toene = {}
+            for i in range(1, 8):
+                x = z.wirbel * min(1.0, abs(b.weg[i, 0]) / weit) * (1.0 if b.einseitig else 0.0)
+                fw = np.array(KNOCHEN) * (1 - 0.8 * x) + np.array(AUSGEWICHEN) * 0.8 * x
+                toene[f"rumpf_C{i}"] = (tuple(fw), 0.35 * x)
+            bild = Bild(z, farben, np.append(bauch, np.zeros(N_ZB + N_HALS)), {"ohne": "OHNE SCHIENE", "mit": "MIT SCHIENE"}[vn],
+                        [], sicht=sicht, glut=glut, spannung=spannung, wirbel=M, toene=toene)
+            self._nacken_text(z, b, e, faktor)
+            if self.h_werte.isChecked():
+                bild.marken = self._nacken_marken(z, b, e, M, kette, s)
+                if z.wirbel > 0.02:                                      # Lot durch die Dornfortsätze und die Linie danach
+                    P = kette.zentren[1:] + np.array([0.0, -26.0, -5.0]) * s
+                    P = np.vstack([P[0] + [0, 0, 16 * s], P, P[-1] - [0, 0, 16 * s]])
+                    n = [1, *range(1, 8), 8]
+                    fw = T.AMBER if b.einseitig else T.TEAL
+                    bild.linien = [(P, T.TEXT, True), ([(M[i] @ np.append(q, 1.0))[:3] for i, q in zip(n, P)], fw, False)]
+            bilder.append(bild)
+        g = f"{grenze * 100:.0f} %"
+        return bilder, ("Zug im Seitenvergleich", [(tuple(verlauf(x, SEITENZUG)), n) for x, n in
+                                                   ((0, "−" + g), (.5, "gleich"), (.75, None), (1, "+" + g))])
+
+    @staticmethod
+    def _nacken_text(z, b, e, faktor):
+        """Beschriftung der Stufe unten im Bild."""
+        s = "rechts" if b.unterschied > 0 else "links"
+        r = b.kontakt_rechts
+        if z.stufe == 1:
+            z.text = "1  Biss trifft beide Seiten" if max(r, 1 - r) < 0.6 else \
+                f"1  Biss trifft vor allem {'rechts' if r > 0.5 else 'links'} auf"
+        elif z.stufe == 2:
+            z.text = f"2  Kaumuskeln ziehen {s} stärker" if b.einseitig else "2  Kaumuskeln ziehen gleich stark"
+        elif z.stufe == 3:
+            z.text = f"3  Halsmuskeln spannen {s} stärker mit" if b.einseitig else "3  Halsmuskeln spannen gleich stark mit"
+        elif z.stufe == 4:
+            z.text = f"4  Halswirbel weichen nach {s} aus · {faktor:.0f}-fach vergrößert" if b.einseitig else \
+                "4  Halswirbel bleiben in der Reihe"
+
+    def _nacken_marken(self, z, b, e, M, kette, s):
+        aus = []
+        if z.stufe == 1 and z.kontakt and len(e.kontaktkraft):
+            r = b.kontakt_rechts
+            i = e.kontakte[:, 0] * (1 if r >= 0.5 else -1) > 0
+            if i.any():
+                p = np.average(e.kontakte[i], axis=0, weights=e.kontaktkraft[i])
+                aus.append((p, f"{zahl(max(r, 1 - r) * 100, 0)} % der Kraft {'rechts' if r >= 0.5 else 'links'}", T.AMBER))
+        elif z.stufe == 2 and z.kau > 0.4:                               # von der Seite ist nur eine Hälfte zu sehen
+            i = 1 if b.unterschied < 0 else 0
+            ort, n = np.array([58.0 - 116 * i, 12.0, -34.0]) * s, ("rechts", "links")
+            aus.append((ort, f"{n[i]} {zahl(b.kau[i] * 100)} % · {n[1 - i]} {zahl(b.kau[1 - i] * 100)} %",
+                        T.AMBER if b.einseitig else T.TEAL))
+        elif z.stufe == 3 and z.hals > 0.4:
+            for w, n, vz in zip(b.hals, ("rechts", "links"), (1, -1)):
+                fw = T.AMBER if b.einseitig and vz * b.unterschied > 0 else T.TEXT
+                hoch = -78.0 if vz * b.unterschied > 0 else -40.0        # versetzt, damit sich die Schilder nicht verdecken
+                aus.append((np.array([40.0 * vz, -42.0, hoch]) * s, f"{n} {zahl(w * 100)} %", fw))
+        elif z.stufe == 4 and z.wirbel > 0.5:
+            for i in (1, 3, 5, 7) if b.einseitig else ():
+                p = (M[i] @ np.append(kette.zentren[i] + np.array([0.0, -26.0, -5.0]) * s, 1.0))[:3]
+                aus.append((p, f"C{i} {zahl(abs(b.weg[i, 0]), 2)} mm · {zahl(abs(b.weg[i, 1]), 2)}°", T.AMBER))
+        return aus
+
+    def _last_bilder(self, var, zeit):
         """Zwei Bilder (rechte/linke Seite) je Zustand mit hervorgehobenen Gelenken und Muskeln."""
         k, v, s = self.fall.k, self.v, self.r_schwelle.value() / 100
         anat = self.fall.anat
@@ -1600,10 +1853,10 @@ class Hauptfenster(QMainWindow):
         if self.ansicht.weit and self.h_weit["skelett"].isChecked():
             sicht["rumpf"] = 0.22
         for vn in (["ohne", "mit"] if var == "geteilt" else [var]):
-            z = self.bew.zustand("ueberlastung", self.zeit, vn)
+            z = self.bew.zustand("ueberlastung", zeit, vn)
             u = v.ueberlastung(vn)
             L = Lage.aus(z.lage)
-            n = len(k.muskeln) + 2 * len(ZUNGENBEIN)
+            n = N_KAU + N_ZB + N_HALS
             for seite, kurz, lang in ((0, "R", "RECHTE SEITE"), (1, "L", "LINKE SEITE")):
                 farben = np.tile([0.44, 0.33, 0.34], (n, 1))
                 deck, glut, liste = np.zeros(n), np.zeros(n), []
@@ -1633,7 +1886,7 @@ class Hauptfenster(QMainWindow):
                         liste.append((None, "Nichts überlastet", T.TEAL))
                 lam = z.laenge / k.l_ruhe
                 bauch = 1.7 * z.akt * k.schliesser + (1 / np.sqrt(np.maximum(lam, 0.5)) - 1) * 7.0
-                bauch = np.append(bauch, np.zeros(2 * len(ZUNGENBEIN)))
+                bauch = np.append(bauch, np.zeros(N_ZB + N_HALS))
                 titel = lang + {"ohne": " · OHNE SCHIENE", "mit": " · MIT SCHIENE"}[vn]
                 bilder.append(Bild(z, farben, bauch, titel, [], spiegeln=seite == 1, sicht=sicht, deckung=deck,
                                    glut=glut, gelenk=gelenk, liste=liste))
@@ -1667,7 +1920,7 @@ class Hauptfenster(QMainWindow):
         """Muskelfarben + Legende je nach gewählter Darstellung."""
         art = self.c_farbe.currentData()
         b = self.bew
-        zb = self._zungenbein(z)                                         # Muskeln hinter den Kaumuskeln
+        zb = self._zusatz(z)                                             # Muskeln hinter den Kaumuskeln
         d = np.append(b.veraenderung(), 0 * zb)
         grenze = max(0.05, np.ceil(np.abs(d).max() * 20 - 1e-6) / 20)
         delta = verlauf(0.5 + 0.5 * d / grenze, UNTERSCHIED)
@@ -1689,21 +1942,12 @@ class Hauptfenster(QMainWindow):
             return spann * (1 - z.differenz) + delta * z.differenz, leg_d if z.differenz > 0.5 else leg_s
         return spann, leg_s
 
-    def _zeichnen(self, sofort=False):
-        if self.bew is None:
-            return
-        prog = self.prog.checkedButton().property("k")
-        var = self.var.checkedButton().property("k")
-        d = DAUER[prog]
-        self.ansicht.zeilen = 1
+    def szene(self, prog, var, zeit):
+        """(Bilder, Legende, Reihen) zu einem Zeitpunkt – für das Fenster und für Videos."""
         if prog == "ueberlastung":
-            self.ansicht.zeilen = 2 if var == "geteilt" else 1
-            self.ansicht.bilder = self._last_bilder(var)
-            self.ansicht.legende = None
-            self.ansicht.update()
-            if not self.r_zeit.isSliderDown():
-                self.r_zeit.setValue(int(1000 * (self.zeit % d) / d))
-            return
+            return self._last_bilder(var, zeit), None, 2 if var == "geteilt" else 1
+        if prog == "nacken":
+            return *self._nacken_bilder(var, zeit), 1
         if prog == "einsetzen":
             liste = ["mit"]
         else:
@@ -1711,24 +1955,43 @@ class Hauptfenster(QMainWindow):
         bilder, leg = [], None
         k = self.fall.k
         for vn in liste:
-            z = self.bew.zustand(prog, self.zeit, vn)
+            z = self.bew.zustand(prog, zeit, vn)
             if self.h_geist.isChecked() and vn == "mit" and z.schiene > 0.5:
                 z.geist = 1.0
             f, leg = self._farbwerte(z, vn)
             lam = z.laenge / k.l_ruhe
             bauch = 1.7 * z.akt * k.schliesser + (1 / np.sqrt(np.maximum(lam, 0.5)) - 1) * 7.0
-            zb = self._zungenbein(z)
+            zb = self._zusatz(z)
             bauch = np.append(bauch, 0 * zb)
             marken = []
             if self.h_werte.isChecked():
                 marken = self._marken(z, prog)
             titel = {"ohne": "OHNE SCHIENE", "mit": "MIT SCHIENE"}[vn] if prog != "einsetzen" else ""
             bilder.append(Bild(z, f, bauch, titel, marken, spannung=np.append(self.bew.anspannung(z), zb)))
-        self.ansicht.bilder = bilder
-        self.ansicht.legende = leg
-        self.ansicht.update()
+        return bilder, leg, 1
+
+    def fahrt_seite(self, var):
+        """Welche Kopfseite die Kamerafahrt zeigt: die, auf der die Muskeln stärker ziehen (+1 rechts, -1 links)."""
+        B = self.nacken_befunde()
+        L = [B[z] for z in (("ohne", "mit") if var == "geteilt" else (var,)) if z in B]
+        return -1 if L and max(L, key=lambda b: abs(b.unterschied)).unterschied < 0 else 1
+
+    def _zeichnen(self, sofort=False):
+        if self.bew is None:
+            return
+        prog = self.prog.checkedButton().property("k")
+        var = self.var.checkedButton().property("k")
+        d = DAUER[prog]
+        a = self.ansicht
+        if prog == "nacken" and self.h_fahrt.isChecked():
+            a.kam.setzen(kamerafahrt(self.zeit, self.fahrt_seite(var)))
+        a.bilder, a.legende, a.zeilen = self.szene(prog, var, self.zeit)
+        a.update()
         if not self.r_zeit.isSliderDown():
             self.r_zeit.setValue(int(1000 * (self.zeit % d) / d))
+        if self._sonder:
+            return
+        bilder, k = a.bilder, self.fall.k
         self._bild_nr += 1
         if sofort or self._bild_nr % 3 == 0:
             z = bilder[-1].zustand
@@ -1821,6 +2084,21 @@ class Hauptfenster(QMainWindow):
             else:
                 QMessageBox.warning(self, APP_NAME, "Das Bild konnte dort nicht gespeichert werden.")
 
+    def video_speichern(self):
+        """Die gewählte Animation als MP4 oder MOV speichern."""
+        if self._beschaeftigt or self.bew is None or self.seiten.currentIndex() != 0:
+            return
+        lief, self.laeuft = self.laeuft, False
+        d = VideoDialog(self)
+        d.exec()
+        if d.fertig:
+            QSettings().setValue("video_ordner", os.path.dirname(d.fertig))
+            self._melde(f"Video gespeichert: {d.fertig}", T.TEAL)
+        d.deleteLater()
+        self.laeuft = lief
+        self._uhr.restart()
+        self._zeichnen(True)
+
     def werte_tabelle(self):
         v, k = self.v, self.fall.k
         mit = v.mit
@@ -1852,6 +2130,19 @@ class Hauptfenster(QMainWindow):
             for i, m in enumerate(k.muskeln[:12]):
                 r(f"Lockeres Zubeißen: Mehrbelastung {m.name} {'rechts' if m.seite == 'R' else 'links'}", "%",
                   a[0][i] * 100, b[0][i] * 100 if b else None)
+        B = self.nacken_befunde()
+        if B:
+            a, b = B["ohne"], B.get("mit")
+            r("Kiefer und Nacken: Beißkraft", "N", v.nacken_kraft, v.nacken_kraft if b else None)
+            for i, s in enumerate(("rechts", "links")):
+                r(f"Kiefer und Nacken: Anspannung Kaumuskeln {s}", "%", a.kau[i] * 100, b and b.kau[i] * 100)
+                r(f"Kiefer und Nacken: Anspannung Halsmuskeln {s}", "%", a.hals[i] * 100, b and b.hals[i] * 100)
+                r(f"Kiefer und Nacken: Zug am Hals {s}", "N", a.zug[i], b and b.zug[i])
+            r("Kiefer und Nacken: Druck auf die Halswirbel", "N", a.druck, b and b.druck)
+            for i, n in enumerate(NAMEN):
+                for j, (was, e) in enumerate((("Versatz (rechts +)", "mm"), ("Neigung (rechts +)", "Grad"),
+                                              ("Drehung (rechts +)", "Grad"))):
+                    r(f"{n} {was}", e, a.weg[i, j], b and b.weg[i, j], 3)
         S = self.fall.schliff
         if S is not None and S.versionen:
             z[1][3] = f"Mit Schiene ({S.version.name})"
@@ -1878,12 +2169,14 @@ class Hauptfenster(QMainWindow):
         m.setTextFormat(Qt.RichText)
         m.setText(f"<b>{APP_NAME}</b> · Version {__version__}<br><br>"
                   "Maus: links drehen · rechts verschieben · Rad zoomen · Doppelklick zurück<br>"
-                  "Leertaste: Animation anhalten/abspielen · M: Muskeln aus/ein · E: Kopf/Erweitert · Strg+S: Bild speichern<br><br>"
-                  "Schiene schleifen: links arbeiten · rechts drehen · Mitte oder Umschalt verschieben · Strg+Rad: "
-                  "Werkzeuggröße · Strg+Z / Strg+Y: rückgängig / wiederholen")
+                  f"Leertaste: Animation anhalten/abspielen · M: Muskeln aus/ein · E: Kopf/Erweitert · {T.STRG}S: Bild speichern<br><br>"
+                  f"Schiene schleifen: links arbeiten · rechts drehen · Mitte oder Umschalt verschieben · {T.STRG}Rad: "
+                  f"Werkzeuggröße · {T.STRG}Z / {T.STRG}Y: rückgängig / wiederholen")
         m.setInformativeText(
             HINWEIS + "<br><br>Ob mit einer Schiene weniger gepresst wird, hängt von der Person ab und lässt sich nicht "
             "aus der Form berechnen. Dafür gibt es den Regler „Angenommene Entspannung“.<br><br>"
+            "Kiefer → Nacken zeigt, wie sich einseitiger Muskelzug bis zu den Halswirbeln fortsetzen könnte. Das Mitspannen "
+            "der Halsmuskeln ist gemessen, dauerhaft verschobene Halswirbel durch einen schiefen Biss sind nicht belegt.<br><br>"
             "Schädel und Muskeln: BodyParts3D, © The Database Center for Life Science, CC BY 4.0 (bearbeitet). "
             "Quellen der Muskelwerte: siehe README.")
         m.exec()

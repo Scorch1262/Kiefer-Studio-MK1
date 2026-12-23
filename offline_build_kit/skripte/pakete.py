@@ -2,14 +2,14 @@
 import os
 import sys
 
-KIT_VERSION = "1.0.1"
+KIT_VERSION = "1.0.2"
 PROGRAMM = "Kiefer-Studio-MK1"
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY_VERSIONEN = ("3.11", "3.12", "3.13")
 
 # Fuer alle Python-Versionen gleich. pefile und pywin32-ctypes braucht PyInstaller nur unter Windows,
 # pip auf dem Mac wuerde sie deshalb nicht von selbst laden - daher ausdruecklich aufgefuehrt.
-GEMEINSAM = ["PySide6-Essentials==6.12.1", "shiboken6==6.12.1", "pyinstaller==6.22.3",
+GEMEINSAM = ["PySide6-Essentials==6.12.1", "shiboken6==6.12.1", "av==18.1.1", "pyinstaller==6.22.3",
              "pyinstaller-hooks-contrib==2026.11", "altgraph==0.17.5", "packaging==26.4",
              "setuptools==84.2.1", "pefile==2024.8.26", "pywin32-ctypes==0.2.3"]
 # Diese Pakete gibt es je Python-Version einzeln (muss zu requirements.txt im Projekt passen).

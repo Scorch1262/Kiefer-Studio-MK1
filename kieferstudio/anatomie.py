@@ -19,12 +19,13 @@ def datenordner():
 
 
 class Teil:
-    __slots__ = ("name", "gruppe", "V", "F", "N", "ao", "w", "p", "titel", "info")
+    __slots__ = ("name", "gruppe", "V", "F", "N", "ao", "w", "p", "titel", "info", "h")
 
     def __init__(self, name, gruppe, V, F, N, ao, w=None, p=None):
         self.name, self.gruppe, self.V, self.F, self.N = name, gruppe, V, F, N
         self.ao, self.w, self.p = ao, w, p
         self.titel, self.info = benennung(name)
+        self.h = None                                   # Mitgehen mit den Halswirbeln (nur erweitertes Modell)
 
 
 # Höchstkräfte in N je Seite, wie in Kiefermodellen üblich (Tabelle 3 in doi:10.1155/2020/2810763).

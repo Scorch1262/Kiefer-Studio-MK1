@@ -9,7 +9,7 @@ import numpy as np
 
 WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, WURZEL)
-from kieferstudio import bogen, export, netz, platzierung as pl, rumpf, schleifen  # noqa: E402
+from kieferstudio import bogen, export, nacken, netz, platzierung as pl, rumpf, schleifen, video  # noqa: E402
 from kieferstudio.anatomie import Anatomie                          # noqa: E402
 from kieferstudio.bewegung import Bewegung                           # noqa: E402
 from kieferstudio.fall import Fall                                   # noqa: E402
@@ -388,7 +388,7 @@ class SchleifTest(unittest.TestCase):
 
 
 class RumpfTest(unittest.TestCase):
-    """Erweitertes Modell: Wirbelsäule, Brustkorb und alle Muskeln am Kiefer."""
+    """Erweitertes Modell: Wirbelsäule, Brustkorb, Zungenbein-, Hals- und Nackenmuskeln."""
 
     @classmethod
     def setUpClass(cls):
@@ -417,33 +417,33 @@ class RumpfTest(unittest.TestCase):
                 self.assertLess(self.baum(rippe).query(knorpel.V)[0].min(), 2.5, knorpel.titel)
                 self.assertLess(brustbein.query(knorpel.V)[0].min(), 3.5, knorpel.titel)
 
-    def test_muskeln_haengen_am_kiefer(self):
-        """Jeder zusätzliche Muskel setzt am Ober- oder Unterkiefer an oder ist über das Zungenbein mit ihm verbunden."""
-        kiefer = self.baum(*[t for t in self.anat.teile if t.name in ("mandibula", "s53649", "s53650")])
+    def test_nur_muskeln_die_mitwirken(self):
+        """Zungenbeinmuskeln hängen am Zungenbein oder Schildknorpel, Hals- und Nackenmuskeln oben an Kopf oder Halswirbeln.
+        Gesichtsmuskeln gibt es nicht."""
+        self.assertEqual({t.gruppe for t in self.r.teile}, {"knochen", "knorpel", "hals", "nacken"})
+        muskeln = [t for t in self.r.teile if t.p is not None]
+        self.assertEqual(sorted(t.name for t in muskeln),
+                         sorted(f"{n}_{s}" for n in rumpf.ZUNGENBEIN + rumpf.HALSMUSKELN for s in "RL"))
         zungenbein = self.baum(self.teil["zungenbein"], self.teil["schildknorpel"])
-        muskeln = [t for t in self.r.teile if t.w is not None]
-        self.assertEqual(len(muskeln), 37)
+        oben = self.baum(*[t for t in self.anat.teile if t.gruppe == "schaedel"], *[self.teil[f"C{i}"] for i in range(1, 8)])
         for t in muskeln:
-            b = zungenbein if t.gruppe == "hals" else kiefer
-            self.assertLess(b.query(t.V)[0].min(), 2.5, t.titel)
+            V = t.V[t.V[:, 2] > np.quantile(t.V[:, 2], 0.8)] if t.gruppe == "nacken" else t.V
+            self.assertLess((zungenbein if t.gruppe == "hals" else oben).query(V)[0].min(), 2.5, t.titel)
             self.assertTrue(t.titel and t.info)
 
-    def test_muskeln_gehen_beim_oeffnen_mit(self):
-        """Ansätze am Unterkiefer bleiben dort, der Rest der Muskeln bleibt am Schädel, am Hals und am Zungenbein."""
-        M = self.k.oeffnung(35.0).matrix(self.k.zentrum)
-        uk = next(t for t in self.anat.teile if t.name == "mandibula")
-        P = netz.flaechenpunkte(uk.V, uk.F, 0.8)[0]
-        zu, auf = schleifen.cKDTree(P), schleifen.cKDTree(P @ M[:3, :3].T + M[:3, 3])
-        for n in ("platysma_R", "genioglossus_L", "constrictor_R", "buccinator_L", "mentalis_R", "dli_L", "dao_R"):
-            t = self.teil[n]
-            w = t.w[:, None]
-            V = t.V * (1 - w) + (t.V @ M[:3, :3].T + M[:3, 3]) * w
-            nah = zu.query(t.V)[0] < 1.0
-            self.assertGreater(nah.sum(), 5, n)
-            self.assertLess(np.median(auf.query(V[nah])[0]), 2.0, n)
-        for t in self.r.teile:
-            if t.gruppe == "hals":
-                self.assertEqual(t.w.max(), 0, t.titel)
+    def test_teile_gehen_mit_ihrem_wirbel(self):
+        """Mitbewegung: Wirbel starr, Muskeln an ihren Ansätzen genauso wie der Knochen dort."""
+        for i in range(1, 8):
+            self.assertTrue((self.teil[f"C{i}"].h == i).all())
+        self.assertTrue((self.teil["T1"].h == 8).all() and (self.teil["clavicula_R"].h == 8).all())
+        self.assertTrue((self.teil["zungenbein"].h == 0).all())
+        for name, wirbel in (("levator_R", (1, 2, 3, 4)), ("obliquus_inf_L", (1, 2)), ("rectus_maj_R", (2,))):
+            t = self.teil[name]
+            self.assertTrue(t.h.min() >= 0 and t.h.max() <= 8)
+            for i in wirbel:
+                nah = self.baum(self.teil[f"C{i}"]).query(t.V)[0] < 1.0
+                self.assertGreater(nah.sum(), 2, (name, i))
+                self.assertLess(abs(np.median(t.h[nah]) - i), 0.4, (name, i))
 
     def test_zungenbein_im_gleichgewicht(self):
         z = rumpf.ZungenbeinKraft(self.r, self.k, 1.0)
@@ -461,31 +461,102 @@ class RumpfTest(unittest.TestCase):
         zu = b.zustand("pressen", 1.3, "ohne")
         self.assertLess(z.anspannung(zu.kraft).max(), 0.02)              # beim Zubeißen ziehen die Öffner nicht
 
-    def test_gesichtsmuskeln_liegen_auf_dem_scan(self):
-        f = Fall(self.anat)
-        f.setze_scan("ok", lade("Beispiel_Gips_Oberkiefer"))
-        f.setze_scan("uk", lade("Beispiel_Gips_Unterkiefer"))
-        f.scans_platzieren()
-        scan = np.vstack([f.anzeigenetz(k)[0].bewegt(f.matrix(k)).V for k in ("ok", "uk")])
-
-        def verdeckt(teile):
-            """Anteil der Scanpunkte vor dem Buccinator (von der Mitte aus gesehen)."""
-            m = np.array([0.0, 24.0 * f.anat.skala])
-            V = np.vstack([t.V for t in teile if t.name.startswith("buccinator")])
-            pol = lambda P: np.stack([np.arctan2(P[:, 0], P[:, 1] - m[1]) * 25, P[:, 2]], 1)      # noqa: E731
-            d, j = schleifen.cKDTree(pol(V)).query(pol(scan))
-            r = lambda P: np.linalg.norm(P[:, :2] - m, axis=1)                                   # noqa: E731
-            n = d < 0.8
-            return np.mean(r(scan)[n] > r(V)[j[n]] + 2.5)
-        ohne, mit = f.anat, self.r.angepasst(f.anat, scan)
-        self.assertGreater(verdeckt(self.r.angepasst(ohne)), 2 * verdeckt(mit))
-        self.assertLess(verdeckt(mit), 0.02)
-        a, b = self.teil["C5"].V * f.anat.skala, next(t for t in mit if t.name == "C5").V
-        np.testing.assert_allclose(a, b, atol=1e-3)
-
     def test_namen(self):
         for t in self.anat.teile + self.r.teile:
             self.assertTrue(t.titel, t.name)
+
+
+class NackenTest(unittest.TestCase):
+    """Vom Biss über die Halsmuskeln bis zu den Halswirbeln."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.r = rumpf.Rumpf.laden()
+        cls.h = nacken.Halskette(cls.r)
+
+    def test_kette_gegen_handrechnung(self):
+        """Ohne Muskeln und Stellreflex: Unter einem reinen Moment am Kopf addieren sich die Nachgiebigkeiten der Gelenke."""
+        K = self.h.K0.copy()
+        K[1, 1] -= nacken.KOPFHALTUNG * 1000
+        K[2, 2] -= nacken.KOPFHALTUNG * 1000
+        for spalte, dof in ((1, 1), (2, 2)):
+            F = np.zeros(24)
+            F[dof] = 100.0                                               # N·mm
+            u = np.linalg.solve(K, F).reshape(8, 3)
+            soll = np.cumsum([100.0 / (g[spalte] * 1000 * 180 / np.pi) for g in nacken.GELENKE][::-1])[::-1]
+            np.testing.assert_allclose(u[:, dof], soll, rtol=1e-9)
+
+    def test_seitengleich(self):
+        self.assertEqual(np.abs(self.h.loesen(0.08, 0.08)).max(), 0)
+        a, b = self.h.loesen(0.05, 0.03), self.h.loesen(0.03, 0.05)
+        np.testing.assert_allclose(a, -b, atol=1e-12)
+        self.assertTrue((a[:, 0] > 0).all() and (a[:, 1] > 0).all())     # weicht zur stärkeren Seite aus
+        self.assertTrue((np.diff(a[:, 0]) < 0).all())                    # oben am meisten
+
+    def test_matrizen(self):
+        weg = nacken.grad(self.h.loesen(0.06, 0.03))
+        M = self.h.matrizen(weg, 1.0)
+        np.testing.assert_array_equal(M[8], np.eye(4))
+        z = self.h.zentren[1]
+        self.assertAlmostEqual((M[1] @ np.append(z, 1))[0] - z[0], weg[1, 0], places=6)
+        oben = (M[1] @ np.append(z + [0, 0, 50], 1))[0] - (M[1] @ np.append(z, 1))[0]
+        self.assertGreater(oben, 0)                                      # Neigung nach rechts: oben wandert nach rechts
+        vorn = (M[1] @ np.append(z + [0, 50, 0], 1))[0] - (M[1] @ np.append(z, 1))[0]
+        self.assertEqual(np.sign(vorn), np.sign(weg[1, 2]))              # Drehung nach rechts: vorn wandert nach rechts
+
+    def test_vom_biss_bis_zum_wirbel(self):
+        for datei, einseitig in (("Beispiel_Oberkiefer", False), ("Beispiel_Oberkiefer_zu_hoher_Zahn", True)):
+            f = Fall(Anatomie.laden())
+            f.setze_scan("ok", lade(datei))
+            f.setze_scan("uk", lade("Beispiel_Unterkiefer"))
+            f.scans_platzieren()
+            v = f.simulieren(mit_knirschen=False, nacken_kraft=100.0)
+            e = v.nacken["ohne"]
+            self.assertLess(abs(e.bisskraft - 100), 3)
+            b = nacken.befund(nacken.Halskette(self.r, f.anat.skala), f.k, e, f.kontaktbereich(e))
+            self.assertEqual(b.einseitig, einseitig)
+            self.assertTrue(0.02 < b.hals.mean() < 0.14)                 # im gemessenen Bereich
+            _nr, mm, neigung, _d = b.groesste()
+            self.assertLess(mm, 1.0)
+            if einseitig:                                                # hoher Zahn links: links mehr Kraft, Hals nach links
+                self.assertLess(b.kontakt_rechts, 0.4)
+                self.assertTrue(b.unterschied < 0 and (b.weg[:, 0] < 0).all())
+                self.assertTrue(mm > 0.05 and neigung < 2)
+                g = nacken.vergroesserung([b, None], 60)
+                self.assertTrue(1 < g <= 60 and (np.abs(b.weg) * g <= nacken.HOECHSTENS + 1e-9).all())
+
+
+class VideoTest(unittest.TestCase):
+    def test_mp4_und_mov(self):
+        import av
+        farbe = np.array([77, 184, 255, 255], np.uint8)                  # Blau, Grün, Rot
+        with tempfile.TemporaryDirectory() as o:
+            for endung in video.ENDUNGEN:
+                p = os.path.join(o, "Probe" + endung)
+                s = video.Schreiber(p, 320, 180, 30)
+                for i in range(12):
+                    B = np.zeros((180, 320, 4), np.uint8)
+                    B[:, :160 + 5 * i] = farbe
+                    s.bild(B)
+                s.fertig()
+                self.assertEqual([d for d in os.listdir(o) if "unfertig" in d], [])
+                with av.open(p) as d:
+                    spur = d.streams.video[0]
+                    bilder = [b.to_ndarray(format="rgb24") for b in d.decode(video=0)]
+                self.assertEqual((spur.codec_context.name, spur.codec_context.pix_fmt), ("h264", "yuv420p"))
+                self.assertEqual((len(bilder), bilder[0].shape), (12, (180, 320, 3)))
+                self.assertLess(np.abs(bilder[0][90, 60].astype(int) - farbe[2::-1]).max(), 12)
+                self.assertLess(bilder[0][90, 250].max(), 12)
+
+    def test_abbruch_und_fehler(self):
+        with tempfile.TemporaryDirectory() as o:
+            s = video.Schreiber(os.path.join(o, "a.mp4"), 320, 180)
+            for _ in range(3):
+                s.bild(np.zeros((180, 320, 4), np.uint8))
+            s.abbrechen()
+            self.assertEqual(os.listdir(o), [])
+            with self.assertRaises(video.VideoFehler):
+                video.Schreiber(os.path.join(o, "fehlt", "a.mp4"), 320, 180)
 
 
 class SpeicherortTest(unittest.TestCase):

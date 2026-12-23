@@ -41,6 +41,8 @@ class Vergleich:
     erreicht: bool = True
     locker: dict = field(default_factory=dict)      # lockeres Zubeißen: {'ref'|'ohne'|'mit': Ergebnis}
     locker_kraft: float = 0.0
+    nacken: dict = field(default_factory=dict)      # Zubeißen mit der Kraft wie beim Knirschen: {'ohne'|'mit': Ergebnis}
+    nacken_kraft: float = 0.0
     rechts: float = 0.5                             # Anteil der Beißkraft rechts mit Schiene
 
     def ueberlastung(self, zustand):
@@ -781,7 +783,8 @@ class Fall:
         return kart
 
     def simulieren(self, beisskraft=250.0, gleiche_kraft=True, material="hart", entspannung=0.0,
-                   mit_knirschen=True, melden=lambda x: None, karten=None, locker_kraft=40.0):
+                   mit_knirschen=True, melden=lambda x: None, karten=None, locker_kraft=40.0,
+                   nacken_kraft=100.0):
         """Rechnet Schlussbiss und Knirschbewegungen ohne und (falls geladen) mit Schiene."""
         kart = karten or self.karten()
         melden(0.15)
@@ -798,7 +801,10 @@ class Fall:
         v.locker_kraft = locker_kraft
         zaehne = [t.V.mean(0) for t in self.anat.gruppe("zahn_uk") if int(t.name[-1]) >= 4]
         v.locker["ref"] = k.gleichmaessig(kart["ohne"][1], zaehne, locker_kraft)
-        v.locker["ohne"] = k.locker(locker_kraft, self._offen(k))
+        offen = self._offen(k)
+        v.locker["ohne"] = k.locker(locker_kraft, offen)
+        v.nacken_kraft = nacken_kraft
+        v.nacken["ohne"] = k.locker(nacken_kraft, offen)
         melden(0.6)
         if "mit" in kart:
             hart = HAERTE[material]
@@ -815,6 +821,7 @@ class Fall:
             if mit_knirschen:
                 self._knirschen(k, v, "mit")
             v.locker["mit"] = k.locker(locker_kraft, offen)
+            v.nacken["mit"] = k.locker(nacken_kraft, offen)
             self._vergleichen(k, v)
         melden(1.0)
         return v

@@ -1,5 +1,16 @@
 # Änderungen
 
+## 1.5.0
+- Neue Animation „Nacken“ (Kiefer → Nacken): zeigt in vier Stufen, wie sich ein einseitiger Biss über Kaumuskeln und
+  mitspannende Halsmuskeln bis zu den Halswirbeln fortsetzen kann. Mit Kamerafahrt, Werten ohne/mit Schiene und
+  Wirbelsäule von hinten; die Wirbelbewegung ist vergrößert dargestellt, die echten Werte stehen daneben
+- Video speichern: jede Animation als MP4 oder MOV, bis 4K, Hochformat, Zeitlupe, Kamerarunde, Speicherort frei wählbar
+- GitHub Actions baut zusätzlich eine Mac-App für Apple-Chips (M1 und neuer), beide Programme kommen ins selbe Release
+- Erweitertes Modell zeigt nur noch Muskeln, die von der Kieferstellung abhängen: Gesichtsmuskeln, Platysma, Zungen- und
+  Schlundmuskeln entfallen, elf Hals- und Nackenmuskeln je Seite kommen dazu
+- Neuer Blick „Hinten“, Halswerte in der CSV-Datei
+- Offline-Build-Kit 1.0.2 mit dem Baustein für Videos
+
 ## 1.4.0
 - Neues erweitertes Modell: Halswirbelsäule und obere Brustwirbel, sechs Rippenpaare, Brustbein, Schlüsselbeine und
   Schulterblätter. Umschalten zwischen „Kopf“ und „Erweitert“ über der 3D-Ansicht oder mit Taste E

@@ -1,4 +1,4 @@
-# PyInstaller-Bauplan: eine einzelne exe ohne Konsole
+# PyInstaller-Bauplan: unter Windows eine einzelne exe ohne Konsole, auf dem Mac eine .app
 import os
 import sys
 
@@ -26,5 +26,14 @@ a = Analysis(
     excludes=["tkinter", "matplotlib", "PIL", "trimesh", "skimage", "pytest", "IPython", "networkx", "sklearn"],
 )
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name=APP_NAME, console=False, upx=False,
-          icon=os.path.join("assets", "icon.ico") if sys.platform == "win32" else None, version=version)
+if sys.platform == "darwin":
+    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name=APP_NAME, console=False, upx=False)
+    ordner = COLLECT(exe, a.binaries, a.datas, name=APP_NAME, upx=False)
+    app = BUNDLE(ordner, name=APP_NAME + ".app", icon=os.path.join("assets", "icon.icns"), version=__version__,
+                 bundle_identifier="de.kieferstudio.mk1",
+                 info_plist={"CFBundleDisplayName": APP_NAME, "CFBundleShortVersionString": __version__,
+                             "CFBundleVersion": __version__, "NSHighResolutionCapable": True,
+                             "LSMinimumSystemVersion": "14.0", "LSApplicationCategoryType": "public.app-category.medical"})
+else:
+    exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name=APP_NAME, console=False, upx=False,
+              icon=os.path.join("assets", "icon.ico") if sys.platform == "win32" else None, version=version)
